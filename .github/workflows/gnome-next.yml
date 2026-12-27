@@ -1,0 +1,33 @@
+# Early warning for new GNOME releases. Never blocks a merge: it is not a required check.
+name: GNOME next
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+permissions: { contents: read }
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [latest, rawhide]
+        suite: [integration, e2e]
+    runs-on: ubuntu-26.04
+    container:
+      image: registry.fedoraproject.org/fedora:${{ matrix.release }}
+      options: --shm-size=1g
+    continue-on-error: true
+    timeout-minutes: 30
+    env: { GDM_TEST_ARTIFACTS: test-artifacts }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ci/setup.sh desktop
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: ci/with-services.sh just test-${{ matrix.suite }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fedora-${{ matrix.release }}-${{ matrix.suite }}-artifacts
+          path: test-artifacts
+          if-no-files-found: ignore

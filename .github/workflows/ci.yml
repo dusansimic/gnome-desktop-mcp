@@ -1,0 +1,52 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ci/setup.sh build
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: just lint # rustfmt, clippy -D warnings, cargo-deny, shellcheck
+
+  unit:
+    runs-on: ubuntu-26.04
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ci/setup.sh build
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: just test-unit
+
+  desktop:
+    needs: [lint, unit]
+    strategy:
+      fail-fast: false
+      matrix: { suite: [integration, e2e] }
+    runs-on: ubuntu-26.04
+    container:
+      image: registry.fedoraproject.org/fedora:44
+      options: --shm-size=1g
+    timeout-minutes: 30
+    env: { GDM_TEST_ARTIFACTS: test-artifacts }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ci/setup.sh desktop
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: ci/with-services.sh just test-${{ matrix.suite }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: ${{ matrix.suite }}-artifacts
+          path: test-artifacts
+          if-no-files-found: ignore

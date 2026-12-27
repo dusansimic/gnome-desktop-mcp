@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""GTK 4 fixture app for desktop tests.
+
+Every event it receives is appended to the file named by GDM_FIXTURE_LOG as one
+JSON object per line, flushed at once, so tests can assert on what really arrived.
+"""
+
+import json
+import os
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gtk
+
+APP_ID = "dev.dusansimic.GnomeDesktopMcpFixture"
+
+
+class EventLog:
+    def __init__(self, path):
+        self._file = open(path, "a", buffering=1, encoding="utf-8")  # noqa: SIM115
+
+    def write(self, kind, **fields):
+        record = {"t": time.monotonic(), "event": kind, **fields}
+        self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self._file.flush()
+        os.fsync(self._file.fileno())
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app, log):
+        super().__init__(application=app, title="GDM Fixture")
+        self.log = log
+        self.set_default_size(640, 480)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(8)
+        self.set_child(box)
+
+        self.label = Gtk.Label(label="idle")
+        self.label.set_name("status-label")
+        box.append(self.label)
+
+        self.button = Gtk.Button(label="Press me")
+        self.button.set_name("action-button")
+        self.button.connect("clicked", self.on_button_clicked)
+        self.clicks = 0
+        box.append(self.button)
+        self._add_click_logging(self.button, "button")
+
+        self.entry = Gtk.Entry()
+        self.entry.set_name("text-entry")
+        self.entry.set_placeholder_text("Type here")
+        self.entry.connect(
+            "changed",
+            lambda e: self.log.write("text", widget="entry", text=e.get_text()),
+        )
+        box.append(self.entry)
+
+        self.textview = Gtk.TextView()
+        self.textview.set_name("text-view")
+        self.textview.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.textview.get_buffer().connect("changed", self.on_buffer_changed)
+        frame = Gtk.ScrolledWindow(vexpand=True, min_content_height=80)
+        frame.set_child(self.textview)
+        box.append(frame)
+
+        self._add_key_logging(self)
+        self._build_drag_area(box)
+        self._build_scroll_area(box)
+
+    def on_button_clicked(self, _button):
+        self.clicks += 1
+        self.label.set_text(f"clicked {self.clicks}")
+
+    def on_buffer_changed(self, buffer):
+        text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
+        self.log.write("text", widget="textview", text=text)
+
+    def _add_click_logging(self, widget, name):
+        gesture = Gtk.GestureClick(button=0)  # 0 = any button
+        gesture.connect(
+            "pressed",
+            lambda g, n, x, y: self.log.write(
+                "click", widget=name, button=g.get_current_button(), count=n, x=x, y=y
+            ),
+        )
+        widget.add_controller(gesture)
+
+    def _add_key_logging(self, widget):
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect(
+            "key-pressed",
+            lambda c, keyval, keycode, state: (
+                self.log.write(
+                    "key",
+                    keyval=keyval,
+                    name=Gdk.keyval_name(keyval),
+                    keycode=keycode,
+                    state=int(state),
+                )
+                or False
+            ),
+        )
+        widget.add_controller(keys)
+
+    def _build_drag_area(self, box):
+        row = Gtk.Box(spacing=8, homogeneous=True)
+        row.set_size_request(-1, 70)
+
+        source = Gtk.Label(label="drag source")
+        source.set_name("drag-source")
+        source.add_css_class("card")
+        drag = Gtk.DragSource(actions=Gdk.DragAction.COPY)
+        drag.connect(
+            "prepare",
+            lambda s, x, y: Gdk.ContentProvider.new_for_value("fixture-payload"),
+        )
+        drag.connect(
+            "drag-begin",
+            lambda s, d: self.log.write("drag-begin", widget="drag-source"),
+        )
+        drag.connect(
+            "drag-end",
+            lambda s, d, deleted: self.log.write(
+                "drag-end", widget="drag-source", deleted=deleted
+            ),
+        )
+        source.add_controller(drag)
+
+        self.drop_label = Gtk.Label(label="drop here")
+        self.drop_label.set_name("drop-target")
+        self.drop_label.add_css_class("card")
+        drop = Gtk.DropTarget.new(str, Gdk.DragAction.COPY)
+        drop.connect("drop", self.on_drop)
+        self.drop_label.add_controller(drop)
+
+        row.append(source)
+        row.append(self.drop_label)
+        box.append(row)
+
+    def on_drop(self, _target, value, x, y):
+        self.drop_label.set_text(f"dropped {value}")
+        self.log.write("drop", widget="drop-target", value=value, x=x, y=y)
+        return True
+
+    def _build_scroll_area(self, box):
+        listbox = Gtk.ListBox()
+        listbox.set_name("scroll-list")
+        for i in range(100):
+            listbox.append(Gtk.Label(label=f"row {i}", xalign=0))
+        scrolled = Gtk.ScrolledWindow(vexpand=True, min_content_height=100)
+        scrolled.set_name("scroll-area")
+        scrolled.set_child(listbox)
+
+        scroll = Gtk.EventControllerScroll(
+            flags=Gtk.EventControllerScrollFlags.BOTH_AXES
+        )
+        scroll.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        scroll.connect(
+            "scroll",
+            lambda c, dx, dy: (
+                self.log.write("scroll", widget="scroll-area", dx=dx, dy=dy) or False
+            ),
+        )
+        scrolled.add_controller(scroll)
+        box.append(scrolled)
+
+
+class App(Gtk.Application):
+    def __init__(self, log):
+        super().__init__(application_id=APP_ID)
+        self.log = log
+
+    def do_activate(self):
+        window = Window(self, self.log)
+        window.present()
+        self.log.write("ready")
+
+
+def main():
+    path = os.environ.get("GDM_FIXTURE_LOG")
+    if not path:
+        sys.exit("GDM_FIXTURE_LOG is not set")
+    return App(EventLog(path)).run(sys.argv[:1])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,30 @@
+# Desktop tests run on at most max(1, nproc - 2) threads, and never more than 4.
+threads := `n=$(( $(nproc) - 2 )); [ "$n" -lt 1 ] && n=1; [ "$n" -gt 4 ] && n=4; echo "$n"`
+
+default:
+    @just --list
+
+build:
+    cargo build --all-targets
+
+lint:
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+    cargo deny check
+    @if command -v shellcheck >/dev/null; then shellcheck ci/*.sh; else echo "shellcheck not installed, skipping"; fi
+
+test-unit:
+    cargo test --lib --bins
+
+# Needs GNOME Shell, PipeWire and logind; see ci/with-services.sh for containers.
+test-integration:
+    cargo test --test integration -- --test-threads={{threads}}
+
+test-e2e:
+    cargo test --test e2e -- --test-threads={{threads}}
+
+test: test-unit test-integration test-e2e
+
+# Runs lint and every test suite in a Fedora container, like GitHub Actions.
+ci:
+    ci/run-local.sh

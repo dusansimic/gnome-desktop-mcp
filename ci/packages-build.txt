@@ -1,0 +1,10 @@
+# Packages needed to build, lint and run the unit tests (Fedora).
+# GStreamer headers are added here when the crate starts linking GStreamer.
+cargo
+clippy
+rustfmt
+gcc
+just
+cargo-deny
+ShellCheck
+git
