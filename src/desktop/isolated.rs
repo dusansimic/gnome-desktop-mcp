@@ -400,7 +400,7 @@ fn group_members(pgid: i32) -> Vec<i32> {
         .collect()
 }
 
-fn random_token() -> Result<String> {
+pub(crate) fn random_token() -> Result<String> {
     let mut bytes = [0u8; 4];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -447,7 +447,10 @@ fn create_dirs(dirs: &Dirs) -> Result<()> {
 fn write_files(dirs: &Dirs, options: &DesktopOptions) -> Result<()> {
     let settings = dirs.config().join("glib-2.0/settings");
     fs::create_dir_all(&settings)?;
-    fs::write(settings.join("keyfile"), keyfile(&options.keyboard_layouts))?;
+    fs::write(
+        settings.join("keyfile"),
+        keyfile(&options.keyboard_layouts, options.notifications),
+    )?;
     fs::write(dirs.config().join("monitors.xml"), monitors_xml(options))?;
     fs::write(dirs.base.join("dbus.conf"), bus_config(dirs))?;
 

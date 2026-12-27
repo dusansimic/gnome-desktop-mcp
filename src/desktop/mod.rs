@@ -9,8 +9,12 @@ use std::path::{Path, PathBuf};
 
 use zbus::Connection;
 
+use crate::capture::Capture;
+use crate::capture::record::{RecordOptions, Recording, RecordingStarted};
+use crate::capture::screenshot::{Screenshot, ScreenshotOptions};
 pub use config::DesktopOptions;
 use isolated::Isolated;
+pub(crate) use isolated::random_token;
 
 use crate::error::{CALL_TIMEOUT, Result, within};
 use crate::input::Input;
@@ -27,6 +31,7 @@ pub struct Launched {
 
 pub struct Desktop {
     // Declared in the order they must go: the session first, the processes last.
+    capture: Capture,
     input: Input,
     conn: Connection,
     isolated: Isolated,
@@ -38,7 +43,8 @@ impl Desktop {
     pub async fn open_isolated(options: DesktopOptions) -> Result<Self> {
         let (isolated, conn) = Isolated::start(&options).await?;
         match connect(&conn).await {
-            Ok(input) => Ok(Self {
+            Ok((input, capture)) => Ok(Self {
+                capture,
                 input,
                 conn,
                 isolated,
@@ -57,6 +63,26 @@ impl Desktop {
 
     pub fn monitors(&self) -> &[MonitorStream] {
         self.input.session().monitors()
+    }
+
+    /// A picture of a monitor, a window or a region. See [`ScreenshotOptions`].
+    pub async fn screenshot(&self, options: ScreenshotOptions) -> Result<Screenshot> {
+        self.capture.screenshot(self.shell(), options).await
+    }
+
+    /// Converts a pixel of an earlier screenshot to logical desktop pixels.
+    pub fn shot_point(&self, shot_id: u64, x: f64, y: f64) -> Result<(f64, f64)> {
+        self.capture.shot_point(shot_id, x, y)
+    }
+
+    /// Starts recording a monitor to a WebM file.
+    pub async fn record_start(&self, options: RecordOptions) -> Result<RecordingStarted> {
+        self.capture.record_start(options).await
+    }
+
+    /// Ends a recording and returns its file with sample frames.
+    pub async fn record_stop(&self, id: &str, samples: usize) -> Result<Recording> {
+        self.capture.record_stop(id, samples).await
     }
 
     pub async fn windows(&self) -> Result<Vec<Window>> {
@@ -104,13 +130,16 @@ impl Desktop {
         self.isolated.shell_pid()
     }
 
-    /// Releases input, ends the session and removes the desktop's processes and files.
+    /// Finishes the recordings, releases input, ends the session and removes the desktop's
+    /// processes and files.
     pub async fn close(self) {
         let Desktop {
+            capture,
             input,
             conn,
             mut isolated,
         } = self;
+        capture.close().await;
         input.close().await;
         let _ = within("close", CALL_TIMEOUT, async {
             conn.graceful_shutdown().await;
@@ -122,11 +151,12 @@ impl Desktop {
     }
 }
 
-async fn connect(conn: &Connection) -> Result<Input> {
+async fn connect(conn: &Connection) -> Result<(Input, Capture)> {
     let shell = ShellClient::new(conn).await?;
     let session = MutterSession::new(conn).await?;
     shell.hide_overview().await?;
     let input = Input::new(session, shell);
     input.warm_up().await?;
-    Ok(input)
+    let capture = Capture::start(conn, input.session()).await?;
+    Ok((input, capture))
 }

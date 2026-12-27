@@ -19,6 +19,13 @@ from gi.repository import Gdk, GLib, Graphene, Gtk
 
 APP_ID = "dev.dusansimic.GnomeDesktopMcpFixture"
 
+# The indicator is red until the button was pressed an odd number of times, then green.
+# Screenshot tests look at its pixels.
+CSS = b"""
+#indicator { background-color: rgb(220, 30, 30); }
+#indicator.on { background-color: rgb(30, 200, 30); }
+"""
+
 
 class EventLog:
     def __init__(self, path):
@@ -52,6 +59,7 @@ class Window(Gtk.ApplicationWindow):
         self.clicks = 0
         box.append(self.button)
         self._add_click_logging(self.button, "button")
+        self._build_picture_row(box)
 
         self.entry = Gtk.Entry()
         self.entry.set_name("text-entry")
@@ -81,6 +89,9 @@ class Window(Gtk.ApplicationWindow):
         self._build_scroll_area(box)
         self._widgets = {
             "button": self.button,
+            "indicator": self.indicator,
+            "animation": self.animation,
+            "animate-toggle": self.animate_toggle,
             "entry": self.entry,
             "textview": self.textview,
             "drag-source": self.drag_source,
@@ -118,6 +129,10 @@ class Window(Gtk.ApplicationWindow):
     def on_button_clicked(self, _button):
         self.clicks += 1
         self.label.set_text(f"clicked {self.clicks}")
+        if self.clicks % 2:
+            self.indicator.add_css_class("on")
+        else:
+            self.indicator.remove_css_class("on")
 
     def on_buffer_changed(self, buffer):
         text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
@@ -168,6 +183,48 @@ class Window(Gtk.ApplicationWindow):
             ),
         )
         widget.add_controller(keys)
+
+    def _build_picture_row(self, box):
+        """Widgets for screenshot tests: a colour that a click flips, and an animation."""
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        row = Gtk.Box(spacing=8)
+
+        self.indicator = Gtk.Box()
+        self.indicator.set_name("indicator")
+        self.indicator.set_size_request(120, 40)
+        row.append(self.indicator)
+
+        # Repaints on every frame while the toggle is on, so the screen never goes still.
+        self.animation = Gtk.DrawingArea()
+        self.animation.set_name("animation")
+        self.animation.set_size_request(120, 40)
+        self.animation.set_draw_func(self._draw_animation)
+        row.append(self.animation)
+
+        self.animate_toggle = Gtk.ToggleButton(label="Animate")
+        self.animate_toggle.set_name("animate-toggle")
+        self.animate_toggle.connect(
+            "toggled",
+            lambda t: self.log.write("animation", active=t.get_active()),
+        )
+        row.append(self.animate_toggle)
+        self.add_tick_callback(self._animate)
+        box.append(row)
+
+    def _animate(self, _widget, _clock):
+        if self.animate_toggle.get_active():
+            self.animation.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+    def _draw_animation(self, _area, cr, width, height):
+        phase = (time.monotonic() * 2) % 1.0 if self.animate_toggle.get_active() else 0
+        cr.set_source_rgb(phase, 0.2, 1.0 - phase)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
 
     def _build_drag_area(self, box):
         row = Gtk.Box(spacing=8, homogeneous=True)

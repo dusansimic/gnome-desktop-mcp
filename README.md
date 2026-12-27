@@ -6,7 +6,7 @@ An MCP server that lets an AI agent use a GNOME desktop: move the pointer, click
 
 ## Status
 
-Early development. The `doctor` command works. The library can start an isolated headless GNOME desktop and drive it with pointer, keyboard, typing and paste input (checked by integration tests). The MCP server is not usable yet.
+Early development. The `doctor` command works. The library can start an isolated headless GNOME desktop, drive it with pointer, keyboard, typing and paste input, take screenshots (whole monitor, window or region, with a wait for the screen to settle) and record a monitor to a WebM file with sample frames. All of this is checked by integration tests. The MCP server is not usable yet.
 
 ## Requirements
 
@@ -19,7 +19,10 @@ Early development. The `doctor` command works. The library can start an isolated
   ```
 
 - A running PipeWire and `org.freedesktop.login1` (logind) on the system bus. Containers usually lack logind; `ci/with-services.sh` shows how to mock it.
-- To build: Rust (edition 2024), plus `just` and `cargo-deny` for the project recipes.
+- To build: Rust (edition 2024) and the GStreamer 1.x development files, which the capture code links (Fedora: `sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel`, plus `pkgconf-pkg-config` and a C compiler). `just` and `cargo-deny` are needed for the project recipes.
+- To run the tests: `ffprobe` and `ffmpeg` (Fedora: `ffmpeg-free`), which check the recorded files.
+
+Recordings go to `~/Videos/gnome-desktop-mcp/` (the Videos folder of the user who runs the program) unless a path is given. The file is never overwritten.
 
 ## Build
 
@@ -53,7 +56,6 @@ The desktop tests start their own private desktop and never touch your session b
 ## Planned
 
 - Your real desktop as an opt-in (live mode)
-- Screenshots and WebM recording
 - The MCP server over stdio
 - Finding widgets through accessibility (AT-SPI)
 - Timed recipes in YAML

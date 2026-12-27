@@ -4,13 +4,16 @@
 use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use gnome_desktop_mcp::capture::Rect;
+use gnome_desktop_mcp::capture::screenshot::{Screenshot, ScreenshotOptions};
 use gnome_desktop_mcp::desktop::{Desktop, DesktopOptions};
 use gnome_desktop_mcp::doctor::{self, SystemProbe};
 use gnome_desktop_mcp::shell::Window;
 use serde_json::Value;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// How long the fixture window must stay unchanged before a test uses its position.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -49,10 +52,16 @@ fn check_machine() {
     }
 }
 
+/// A process may have four isolated desktops open, and tests run in parallel, so a test
+/// that needs a desktop waits for a free slot.
+static SLOTS: Semaphore = Semaphore::const_new(4);
+
 /// A desktop that copies its logs to `$GDM_TEST_ARTIFACTS/<test name>/` when the test fails.
 pub struct TestDesktop {
     desktop: Option<Desktop>,
     name: String,
+    /// Given back when the desktop (and its partner, in a pair) is gone.
+    _slots: Arc<SemaphorePermit<'static>>,
 }
 
 impl Deref for TestDesktop {
@@ -64,6 +73,26 @@ impl Deref for TestDesktop {
 }
 
 pub async fn open(options: DesktopOptions) -> TestDesktop {
+    let slots = SLOTS
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
+    open_with(options, Arc::new(slots)).await
+}
+
+/// Two desktops for one test. They are taken together: two tests that each wait for a
+/// second slot while holding the first could block each other forever.
+pub async fn open_pair(options: DesktopOptions) -> (TestDesktop, TestDesktop) {
+    let slots = SLOTS
+        .acquire_many(2)
+        .await
+        .expect("the semaphore is never closed");
+    let slots = Arc::new(slots);
+    let first = open_with(options.clone(), slots.clone()).await;
+    (first, open_with(options, slots).await)
+}
+
+async fn open_with(options: DesktopOptions, slots: Arc<SemaphorePermit<'static>>) -> TestDesktop {
     check_machine();
     let desktop = Desktop::open_isolated(options)
         .await
@@ -82,6 +111,7 @@ pub async fn open(options: DesktopOptions) -> TestDesktop {
     TestDesktop {
         desktop: Some(desktop),
         name,
+        _slots: slots,
     }
 }
 
@@ -114,7 +144,38 @@ impl Drop for TestDesktop {
             if let Err(e) = copy_dir(&desktop.log_dir(), &target) {
                 eprintln!("could not save logs to {}: {e}", target.display());
             }
+            save_last_screenshot(desktop, &target.join("last-screenshot.png"));
         }
+    }
+}
+
+/// Saves what the desktop shows now, if it can still tell. A desktop that has died or hangs
+/// has nothing to show, and that must not hide the failure of the test.
+fn save_last_screenshot(desktop: &Desktop, file: &Path) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    // The test thread is inside the runtime and cannot block on it, so ask from another.
+    let shot = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let options = ScreenshotOptions {
+                    settle: false,
+                    ..Default::default()
+                };
+                runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), desktop.screenshot(options)).await
+                })
+            })
+            .join()
+    });
+    match shot {
+        Ok(Ok(Ok(shot))) => {
+            if let Err(e) = fs::write(file, shot.png) {
+                eprintln!("could not save {}: {e}", file.display());
+            }
+        }
+        _ => eprintln!("no last screenshot to save"),
     }
 }
 
@@ -373,6 +434,20 @@ impl Fixture {
         )
     }
 
+    /// A widget's rectangle in logical desktop pixels, shrunk inwards to whole pixels.
+    pub fn rect(&self, widget: &str) -> Rect {
+        let b = &self.bounds[widget];
+        let v = |i: usize| {
+            b[i].as_f64()
+                .unwrap_or_else(|| panic!("no bounds for {widget}"))
+        };
+        let x = f64::from(self.window.frame[0]) + v(0);
+        let y = f64::from(self.window.frame[1]) + v(1);
+        let (right, bottom) = (x + v(2), y + v(3));
+        let (x, y) = (x.ceil() as i32, y.ceil() as i32);
+        Rect::new(x, y, right.floor() as i32 - x, bottom.floor() as i32 - y)
+    }
+
     pub fn size(&self, widget: &str) -> (f64, f64) {
         let b = &self.bounds[widget];
         (b[2].as_f64().unwrap(), b[3].as_f64().unwrap())
@@ -390,4 +465,84 @@ fn placeholder_window() -> Window {
         frame: [0; 4],
         buffer: [0; 4],
     }
+}
+
+/// The colours of the fixture's indicator, which a click flips (see `tests/fixture/app.py`).
+pub const RED: [u8; 3] = [220, 30, 30];
+pub const GREEN: [u8; 3] = [30, 200, 30];
+
+pub fn decode(png: &[u8]) -> image::RgbImage {
+    image::load_from_memory(png)
+        .expect("the screenshot is a PNG")
+        .to_rgb8()
+}
+
+/// The colour of a widget in an image, or `None` if its area has more than one colour.
+/// `origin` is the logical position of the image's top left corner and `scale` its pixels
+/// per logical pixel. The pixels are the subject of the capture tests; every other test
+/// asserts on events and text instead.
+pub fn uniform_colour(
+    image: &image::RgbImage,
+    origin: (i32, i32),
+    scale: f64,
+    widget: Rect,
+) -> Option<[u8; 3]> {
+    const MARGIN: i32 = 3;
+    let to_px = |logical: i32, origin: i32| (f64::from(logical - origin) * scale) as u32;
+    let (x0, y0) = (
+        to_px(widget.x + MARGIN, origin.0),
+        to_px(widget.y + MARGIN, origin.1),
+    );
+    let (x1, y1) = (
+        to_px(widget.x + widget.width - MARGIN, origin.0),
+        to_px(widget.y + widget.height - MARGIN, origin.1),
+    );
+    assert!(
+        x1 <= image.width() && y1 <= image.height() && x0 < x1 && y0 < y1,
+        "{widget:?} is not inside the image"
+    );
+    let first = image.get_pixel(x0, y0).0;
+    (y0..y1)
+        .all(|y| (x0..x1).all(|x| image.get_pixel(x, y).0 == first))
+        .then_some(first)
+}
+
+/// [`uniform_colour`] for a screenshot.
+pub fn shot_colour(shot: &Screenshot, widget: Rect) -> Option<[u8; 3]> {
+    uniform_colour(
+        &decode(&shot.png),
+        (shot.region.x, shot.region.y),
+        shot.scale,
+        widget,
+    )
+}
+
+/// The mean colour of a widget in a (lossy) video frame, within `tolerance` of `expected`
+/// on every channel. Compression changes colours slightly, so a video is never compared
+/// pixel by pixel.
+pub fn is_roughly(
+    image: &image::RgbImage,
+    origin: (i32, i32),
+    scale: f64,
+    widget: Rect,
+    expected: [u8; 3],
+) -> bool {
+    let to_px = |logical: i32, origin: i32| (f64::from(logical - origin) * scale) as u32;
+    let (x0, y0) = (to_px(widget.x + 3, origin.0), to_px(widget.y + 3, origin.1));
+    let (x1, y1) = (
+        to_px(widget.x + widget.width - 3, origin.0),
+        to_px(widget.y + widget.height - 3, origin.1),
+    );
+    let count = f64::from((x1 - x0) * (y1 - y0));
+    let mut sum = [0.0; 3];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            for (total, v) in sum.iter_mut().zip(image.get_pixel(x, y).0) {
+                *total += f64::from(v);
+            }
+        }
+    }
+    sum.iter()
+        .zip(expected)
+        .all(|(total, want)| (total / count - f64::from(want)).abs() <= 25.0)
 }

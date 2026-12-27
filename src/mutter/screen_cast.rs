@@ -1,5 +1,5 @@
-//! `org.gnome.Mutter.ScreenCast`: one stream per monitor, linked to the remote desktop
-//! session. Input needs the stream path; capture (a later phase) needs the PipeWire node.
+//! `org.gnome.Mutter.ScreenCast`: one stream per monitor. Input needs the stream path;
+//! capture needs the PipeWire node.
 
 use std::collections::HashMap;
 
@@ -28,6 +28,11 @@ pub trait ScreenCastSession {
         connector: &str,
         properties: HashMap<&str, Variant<'_>>,
     ) -> zbus::Result<OwnedObjectPath>;
+
+    /// Only for a session that is not linked to a remote desktop session; a linked one
+    /// is started by the remote desktop session.
+    fn start(&self) -> zbus::Result<()>;
+    fn stop(&self) -> zbus::Result<()>;
 }
 
 #[proxy(

@@ -114,7 +114,138 @@ struct State {
     clipboard: Option<Clipboard>,
 }
 
+/// Pointer and keyboard input of one desktop.
+///
+/// Every operation runs in a task of its own, so dropping the future that waits for it
+/// (a timeout, a cancelled request) cannot stop it halfway: the operation finishes, or
+/// fails, and its cleanup releases held keys and buttons and puts the clipboard back.
+/// An operation that was cancelled therefore still runs to its end, which is bounded by
+/// its own arguments (the duration of a drag, the length of a text).
 pub struct Input {
+    inner: Arc<Inner>,
+}
+
+impl Input {
+    pub fn new(session: MutterSession, shell: ShellClient) -> Self {
+        let inner = Inner {
+            session,
+            shell,
+            layouts: Mutex::new(HashMap::new()),
+            state: AsyncMutex::new(State::default()),
+        };
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    pub fn session(&self) -> &MutterSession {
+        &self.inner.session
+    }
+
+    pub fn shell(&self) -> &ShellClient {
+        &self.inner.shell
+    }
+
+    /// Runs `op` to its end in its own task, whatever happens to the caller.
+    async fn run<T: Send + 'static>(
+        &self,
+        op: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        match tokio::spawn(op).await {
+            Ok(result) => result,
+            Err(e) => match e.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // The runtime is shutting down.
+                Err(_) => Err(Error::DesktopClosed),
+            },
+        }
+    }
+
+    /// Run once after the session starts, before any typing.
+    pub async fn warm_up(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        self.run(async move { inner.warm_up().await }).await
+    }
+
+    /// Moves the pointer to logical desktop pixels and returns where it ended up.
+    pub async fn move_pointer(
+        &self,
+        x: f64,
+        y: f64,
+        duration: Option<Duration>,
+    ) -> Result<(i32, i32)> {
+        let inner = self.inner.clone();
+        self.run(async move { inner.move_pointer(x, y, duration).await })
+            .await
+    }
+
+    pub async fn click(
+        &self,
+        x: f64,
+        y: f64,
+        button: Button,
+        count: u32,
+        modifiers: &[Modifier],
+    ) -> Result<(i32, i32)> {
+        let inner = self.inner.clone();
+        let modifiers = modifiers.to_vec();
+        self.run(async move { inner.click(x, y, button, count, &modifiers).await })
+            .await
+    }
+
+    pub async fn drag(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        button: Button,
+        duration: Duration,
+    ) -> Result<(i32, i32)> {
+        let inner = self.inner.clone();
+        self.run(async move { inner.drag(from, to, button, duration).await })
+            .await
+    }
+
+    /// Scrolls, after moving the pointer to `at` if given.
+    pub async fn scroll(&self, at: Option<(f64, f64)>, amount: Scroll) -> Result<(i32, i32)> {
+        let inner = self.inner.clone();
+        self.run(async move { inner.scroll(at, amount).await })
+            .await
+    }
+
+    /// Presses a key or chord such as `Return` or `ctrl+shift+s`.
+    pub async fn press_key(&self, chord: &str) -> Result<()> {
+        let inner = self.inner.clone();
+        let chord = chord.to_owned();
+        self.run(async move { inner.press_key(&chord).await }).await
+    }
+
+    /// Types text and returns the method that was used.
+    pub async fn type_text(&self, text: &str, options: TypeOptions) -> Result<TypeMethod> {
+        let inner = self.inner.clone();
+        let text = text.to_owned();
+        self.run(async move { inner.type_text(&text, options).await })
+            .await
+    }
+
+    /// Releases every key and button that is still down.
+    pub async fn release_all(&self) {
+        let inner = self.inner.clone();
+        let _ = self
+            .run(async move {
+                inner.release_all().await;
+                Ok(())
+            })
+            .await;
+    }
+
+    /// Releases everything and ends the session.
+    pub async fn close(self) {
+        self.release_all().await;
+        self.inner.session.close().await;
+    }
+}
+
+struct Inner {
     session: MutterSession,
     shell: ShellClient,
     layouts: Mutex<HashMap<String, Arc<Layout>>>,
@@ -122,26 +253,9 @@ pub struct Input {
     state: AsyncMutex<State>,
 }
 
-impl Input {
-    pub fn new(session: MutterSession, shell: ShellClient) -> Self {
-        Self {
-            session,
-            shell,
-            layouts: Mutex::new(HashMap::new()),
-            state: AsyncMutex::new(State::default()),
-        }
-    }
-
-    pub fn session(&self) -> &MutterSession {
-        &self.session
-    }
-
-    pub fn shell(&self) -> &ShellClient {
-        &self.shell
-    }
-
+impl Inner {
     /// Run once after the session starts, before any typing.
-    pub async fn warm_up(&self) -> Result<()> {
+    async fn warm_up(&self) -> Result<()> {
         let mut st = self.state.lock().await;
         let result = async {
             let shift = Key::Keysym(Modifier::Shift.keysym());
@@ -154,18 +268,13 @@ impl Input {
     }
 
     /// Moves the pointer to logical desktop pixels and returns where it ended up.
-    pub async fn move_pointer(
-        &self,
-        x: f64,
-        y: f64,
-        duration: Option<Duration>,
-    ) -> Result<(i32, i32)> {
+    async fn move_pointer(&self, x: f64, y: f64, duration: Option<Duration>) -> Result<(i32, i32)> {
         let mut st = self.state.lock().await;
         let result = self.move_to(x, y, duration).await;
         self.finish(&mut st, result).await
     }
 
-    pub async fn click(
+    async fn click(
         &self,
         x: f64,
         y: f64,
@@ -202,7 +311,7 @@ impl Input {
         self.finish(&mut st, result).await
     }
 
-    pub async fn drag(
+    async fn drag(
         &self,
         from: (f64, f64),
         to: (f64, f64),
@@ -223,7 +332,7 @@ impl Input {
     }
 
     /// Scrolls, after moving the pointer to `at` if given.
-    pub async fn scroll(&self, at: Option<(f64, f64)>, amount: Scroll) -> Result<(i32, i32)> {
+    async fn scroll(&self, at: Option<(f64, f64)>, amount: Scroll) -> Result<(i32, i32)> {
         let mut st = self.state.lock().await;
         let result = async {
             if let Some((x, y)) = at {
@@ -253,7 +362,7 @@ impl Input {
     }
 
     /// Presses a key or chord such as `Return` or `ctrl+shift+s`.
-    pub async fn press_key(&self, chord: &str) -> Result<()> {
+    async fn press_key(&self, chord: &str) -> Result<()> {
         let chord = parse_chord(chord)?;
         let mut st = self.state.lock().await;
         let result = self.press_chord(&mut st, &chord).await;
@@ -261,7 +370,7 @@ impl Input {
     }
 
     /// Types text and returns the method that was used.
-    pub async fn type_text(&self, text: &str, options: TypeOptions) -> Result<TypeMethod> {
+    async fn type_text(&self, text: &str, options: TypeOptions) -> Result<TypeMethod> {
         let mut st = self.state.lock().await;
         let result = async {
             let layout = self.active_layout().await?;
@@ -277,15 +386,9 @@ impl Input {
     }
 
     /// Releases every key and button that is still down.
-    pub async fn release_all(&self) {
+    async fn release_all(&self) {
         let mut st = self.state.lock().await;
         self.release_held(&mut st).await;
-    }
-
-    /// Releases everything and ends the session.
-    pub async fn close(self) {
-        self.release_all().await;
-        self.session.close().await;
     }
 
     /// A failed operation must not leave keys or buttons down.

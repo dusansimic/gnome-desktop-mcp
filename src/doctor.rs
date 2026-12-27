@@ -15,12 +15,15 @@ use serde::Serialize;
 use crate::shell::EXTENSION_UUID;
 
 const SUPPORTED_SHELL_MAJOR: u32 = 50;
-const GST_ELEMENTS: [&str; 5] = [
+const GST_ELEMENTS: [&str; 8] = [
     "pipewiresrc",
     "videoconvert",
     "videorate",
     "vp8enc",
+    "vp8dec",
     "webmmux",
+    "matroskademux",
+    "appsink",
 ];
 /// Where distributions put the AT-SPI helper programs (they are not on `PATH`).
 const ATSPI_DIRS: [&str; 5] = [
@@ -220,7 +223,9 @@ fn check_gst_element(probe: &dyn Probe, element: &str) -> Check {
     let name = format!("gst:{element}");
     let hint = match element {
         "pipewiresrc" => "sudo dnf install pipewire-gstreamer",
-        "vp8enc" | "webmmux" | "videorate" => "sudo dnf install gstreamer1-plugins-good",
+        "vp8enc" | "vp8dec" | "webmmux" | "matroskademux" | "videorate" => {
+            "sudo dnf install gstreamer1-plugins-good"
+        }
         _ => "sudo dnf install gstreamer1-plugins-base",
     };
     let Some(inspect) = probe.find_in_path("gst-inspect-1.0") else {

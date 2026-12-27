@@ -1,6 +1,6 @@
 use std::process::Command;
 
-const EXPECTED_CHECKS: [&str; 12] = [
+const EXPECTED_CHECKS: [&str; 15] = [
     "gnome-shell",
     "dbus-daemon",
     "at-spi-bus-launcher",
@@ -10,7 +10,10 @@ const EXPECTED_CHECKS: [&str; 12] = [
     "gst:videoconvert",
     "gst:videorate",
     "gst:vp8enc",
+    "gst:vp8dec",
     "gst:webmmux",
+    "gst:matroskademux",
+    "gst:appsink",
     "logind",
     "extension",
 ];

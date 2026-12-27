@@ -49,6 +49,9 @@ pub struct DesktopOptions {
     /// Extra environment variables for every process on the desktop; they win over the
     /// inherited ones.
     pub env: Vec<(String, String)>,
+    /// Show notification banners. Off by default, because a banner covers part of the
+    /// screen; turn it on to see how an application's notifications look.
+    pub notifications: bool,
 }
 
 impl Default for DesktopOptions {
@@ -58,6 +61,7 @@ impl Default for DesktopOptions {
             scale: 1.0,
             keyboard_layouts: vec!["us".to_owned()],
             env: Vec::new(),
+            notifications: false,
         }
     }
 }
@@ -227,7 +231,7 @@ pub fn bus_config(dirs: &Dirs) -> String {
 }
 
 /// dconf keyfile with only the keys the desktop needs.
-pub fn keyfile(layouts: &[String]) -> String {
+pub fn keyfile(layouts: &[String], notifications: bool) -> String {
     let sources: Vec<String> = layouts.iter().map(|l| format!("('xkb', '{l}')")).collect();
     format!(
         "[org/gnome/shell]\n\
@@ -240,7 +244,7 @@ pub fn keyfile(layouts: &[String]) -> String {
          enable-hot-corners=false\n\
          \n\
          [org/gnome/desktop/notifications]\n\
-         show-banners=false\n\
+         show-banners={notifications}\n\
          \n\
          [org/gnome/desktop/input-sources]\n\
          sources=[{}]\n",
@@ -412,11 +416,12 @@ mod tests {
 
     #[test]
     fn keyfile_enables_the_extension_and_sets_layouts() {
-        let text = keyfile(&["rs".into(), "us".into()]);
+        let text = keyfile(&["rs".into(), "us".into()], false);
         assert!(text.contains("enabled-extensions=['gnome-desktop-mcp@dusansimic.dev']"));
         assert!(text.contains("sources=[('xkb', 'rs'), ('xkb', 'us')]"));
         assert!(text.contains("enable-hot-corners=false"));
         assert!(text.contains("show-banners=false"));
+        assert!(keyfile(&["us".into()], true).contains("show-banners=true"));
         assert!(
             text.lines().filter(|l| l.contains('=')).count() <= 9,
             "trimmed"

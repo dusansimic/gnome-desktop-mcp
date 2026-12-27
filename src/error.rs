@@ -15,6 +15,8 @@ pub enum Error {
     TooManyDesktops(usize),
     #[error("point ({x}, {y}) is outside every monitor")]
     OutOfBounds { x: f64, y: f64 },
+    #[error("the region {0} does not lie on one monitor")]
+    RegionOutOfBounds(String),
     #[error("pointer is at ({actual_x}, {actual_y}) instead of ({expected_x}, {expected_y})")]
     PointerMismatch {
         expected_x: i32,
@@ -28,6 +30,18 @@ pub enum Error {
     KeyUnavailable { key: String, layout: String },
     #[error("the clipboard failed: {0}")]
     Clipboard(String),
+    #[error("capture failed: {0}")]
+    Capture(String),
+    #[error("there is no screenshot {0}; only the most recent ones are remembered")]
+    UnknownShot(u64),
+    #[error("there is no window {0}")]
+    WindowNotFound(u64),
+    #[error("monitor {0} is already being recorded")]
+    RecordingActive(usize),
+    #[error("there is no recording {0:?}")]
+    UnknownRecording(String),
+    #[error("{} already exists and is not overwritten", .0.display())]
+    FileExists(std::path::PathBuf),
     #[error("the helper extension failed: {0}")]
     Extension(String),
     #[error("invalid argument: {0}")]
@@ -70,10 +84,17 @@ impl Error {
             Self::DesktopClosed => "desktop_closed",
             Self::TooManyDesktops(_) => "too_many_desktops",
             Self::OutOfBounds { .. } => "out_of_bounds",
+            Self::RegionOutOfBounds(_) => "out_of_bounds",
             Self::PointerMismatch { .. } => "pointer_mismatch",
             Self::InvalidKey { .. } => "invalid_key",
             Self::KeyUnavailable { .. } => "key_unavailable",
             Self::Clipboard(_) => "clipboard_failed",
+            Self::Capture(_) => "capture_failed",
+            Self::UnknownShot(_) => "unknown_shot",
+            Self::WindowNotFound(_) => "window_not_found",
+            Self::RecordingActive(_) => "recording_active",
+            Self::UnknownRecording(_) => "unknown_recording",
+            Self::FileExists(_) => "file_exists",
             Self::Extension(_) => "extension_failed",
             Self::InvalidArgument(_) => "invalid_argument",
             Self::Timeout { .. } => "timeout",
@@ -111,6 +132,13 @@ mod tests {
                 "key_unavailable",
             ),
             (Error::Clipboard("x".into()), "clipboard_failed"),
+            (Error::RegionOutOfBounds("x".into()), "out_of_bounds"),
+            (Error::Capture("x".into()), "capture_failed"),
+            (Error::UnknownShot(3), "unknown_shot"),
+            (Error::WindowNotFound(3), "window_not_found"),
+            (Error::RecordingActive(0), "recording_active"),
+            (Error::UnknownRecording("x".into()), "unknown_recording"),
+            (Error::FileExists("/a".into()), "file_exists"),
             (
                 Error::Timeout {
                     what: "x".into(),

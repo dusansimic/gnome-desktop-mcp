@@ -1,5 +1,5 @@
 # Packages needed to build, lint and run the unit tests (Fedora).
-# GStreamer headers are added here when the crate starts linking GStreamer.
+# The GStreamer crates link the C libraries through pkg-config.
 cargo
 clippy
 rustfmt
@@ -11,3 +11,7 @@ git
 xkeyboard-config
 util-linux
 grep
+gstreamer1-devel
+gstreamer1-plugins-base-devel
+glib2-devel
+pkgconf-pkg-config

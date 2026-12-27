@@ -216,8 +216,13 @@ impl MutterSession {
         .await
     }
 
+    /// A receiver that turns `true` when the session ends.
+    pub fn closed(&self) -> watch::Receiver<bool> {
+        self.closed.clone()
+    }
+
     /// Ends the session. A session that is merely dropped ends when its connection does.
-    pub async fn close(self) {
+    pub async fn close(&self) {
         if !self.is_closed() {
             let _ = within("RemoteDesktop.Stop", CALL_TIMEOUT, self.rd.stop()).await;
         }
@@ -227,6 +232,67 @@ impl MutterSession {
 impl Drop for MutterSession {
     fn drop(&mut self) {
         self.watcher.abort();
+    }
+}
+
+/// One monitor's screen cast in a session of its own, not linked to the remote desktop
+/// session. Recording uses it so that a slow encoder cannot stall the frames screenshots
+/// read.
+pub struct CastSession {
+    session: ScreenCastSessionProxy<'static>,
+    /// PipeWire node that carries the frames.
+    pub node_id: u32,
+}
+
+impl CastSession {
+    pub async fn start(conn: &Connection, connector: &str) -> Result<Self> {
+        let path = within(
+            "ScreenCast.CreateSession",
+            CALL_TIMEOUT,
+            ScreenCastProxy::new(conn)
+                .await?
+                .create_session(HashMap::new()),
+        )
+        .await?;
+        let session = ScreenCastSessionProxy::builder(conn)
+            .path(path)
+            .build()
+            .await?;
+        let mut options = HashMap::new();
+        options.insert("cursor-mode", Variant::from(CURSOR_MODE_EMBEDDED));
+        let stream_path = within(
+            "RecordMonitor",
+            CALL_TIMEOUT,
+            session.record_monitor(connector, options),
+        )
+        .await?;
+        let stream = ScreenCastStreamProxy::builder(conn)
+            .path(stream_path)
+            .build()
+            .await?;
+        let mut added = stream.receive_pipe_wire_stream_added().await?;
+        let started = within("ScreenCast.Start", CALL_TIMEOUT, session.start()).await;
+        let node = match started {
+            Ok(()) => {
+                within("PipeWireStreamAdded", STREAM_TIMEOUT, async {
+                    added.next().await.ok_or(Error::DesktopClosed)
+                })
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match node.and_then(|signal| Ok(signal.args()?.node_id)) {
+            Ok(node_id) => Ok(Self { session, node_id }),
+            Err(e) => {
+                let _ = within("ScreenCast.Stop", CALL_TIMEOUT, session.stop()).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Ends the cast. Fails quietly when the Shell is already gone.
+    pub async fn stop(&self) {
+        let _ = within("ScreenCast.Stop", CALL_TIMEOUT, self.session.stop()).await;
     }
 }
 
