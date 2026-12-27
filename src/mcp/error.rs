@@ -84,6 +84,19 @@ pub fn hint(code: &str) -> &'static str {
         "launch_failed" => {
             "Check the command or the desktop file. The log file of the app may say more."
         }
+        "accessibility_failed" => {
+            "Call desktop_status to see if the desktop is still alive. Apps that do not support accessibility cannot be searched; use screenshots and coordinates for them."
+        }
+        "element_not_found" => {
+            "Call ui_find with fewer filters to see what the window has, or take a screenshot. A widget that is not on screen is only found with include_hidden."
+        }
+        "element_ambiguous" => {
+            "Add a window_id, role or more of the name to the query, or use the id of one candidate from ui_find."
+        }
+        "element_gone" => "Call ui_find again for a new id. Ids last only while the widget exists.",
+        "element_not_clickable" => {
+            "Call screenshot to see why. Scroll it into view, close what covers it, or activate its window with window_activate; then try again."
+        }
         "extension_failed" => "Call desktop_status. If that says desktop_closed, the Shell died.",
         "invalid_argument" => {
             "Fix the argument named in the message. The input schema of the tool lists what is allowed."

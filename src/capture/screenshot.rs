@@ -18,8 +18,11 @@ use crate::mutter::Monitor;
 use crate::mutter::display_config::monitor_at;
 use crate::shell::ShellClient;
 
-/// The screen counts as settled when no frame arrived for this long.
+/// The screen counts as settled when no frame arrived for this long. On a slow machine it
+/// is longer, see [`quiet_for`].
 pub const QUIET: Duration = Duration::from_millis(100);
+/// The longest quiet time [`quiet_for`] gives.
+pub const QUIET_MAX: Duration = Duration::from_millis(400);
 /// Waiting for the screen to settle stops after this long.
 pub const SETTLE_LIMIT: Duration = Duration::from_secs(1);
 /// The longest side of a screenshot, unless `full` is asked for.
@@ -125,17 +128,36 @@ pub(crate) enum Step {
     Wait(Instant),
 }
 
-/// Decides if the screen is still. `call` is when the screenshot was asked for: a frame
-/// from before it does not count, so a screenshot never returns earlier than [`QUIET`]
-/// after the call.
+/// What apps and the Shell did before the quiet time is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchUp {
+    /// Every app answered, and the Shell painted. Count `quiet` from now.
+    Done { quiet: Duration },
+    /// An app did not answer in time, so the screen cannot be known to be up to date.
+    Behind,
+}
+
+/// The quiet time for a machine on which the calls to apps took `round_trips`: three times
+/// the slowest one, at least [`QUIET`] and at most [`QUIET_MAX`]. An app that needs 30 ms to
+/// answer a call needs longer than 30 ms to draw, so a slow machine gets more time.
+pub fn quiet_for(round_trips: &[Duration]) -> Duration {
+    let slowest = round_trips.iter().max().copied().unwrap_or_default();
+    (slowest * 3).clamp(QUIET, QUIET_MAX)
+}
+
+/// Decides if the screen is still. `call` is when the screenshot was asked for and counts
+/// the limit from. A frame from before `from` does not count, so a screenshot never
+/// returns earlier than `quiet` after `from`. `from` is `call`, or the moment that apps
+/// and the Shell had caught up with it.
 pub(crate) fn settle_step(
     call: Instant,
+    from: Instant,
     last_frame: Option<Instant>,
     now: Instant,
     quiet: Duration,
     limit: Duration,
 ) -> Step {
-    let quiet_since = last_frame.map_or(call, |at| at.max(call));
+    let quiet_since = last_frame.map_or(from, |at| at.max(from));
     let settled_at = quiet_since + quiet;
     let give_up_at = call + limit;
     if now >= settled_at {
@@ -300,6 +322,7 @@ pub(crate) fn encode_png(image: RgbImage, out: (u32, u32)) -> Result<Vec<u8>> {
 async fn wait_settled(
     stream: &Stream,
     call: Instant,
+    from: Instant,
     quiet: Duration,
     limit: Duration,
 ) -> Result<bool> {
@@ -309,7 +332,7 @@ async fn wait_settled(
             return Err(Error::Capture(reason));
         }
         let last = stream.latest().map(|f| f.at);
-        match settle_step(call, last, Instant::now(), quiet, limit) {
+        match settle_step(call, from, last, Instant::now(), quiet, limit) {
             Step::Settled => return Ok(true),
             Step::TimedOut => return Ok(false),
             Step::Wait(until) => {
@@ -323,12 +346,16 @@ async fn wait_settled(
 }
 
 impl Capture {
-    pub async fn screenshot(
+    /// Takes a screenshot for a caller that made apps and the Shell catch up first
+    /// (`caught_up` is `Some` exactly when `settle` is on). `call` is when it began; the
+    /// settle limit counts from there, the quiet time from now.
+    pub async fn screenshot_after(
         &self,
         shell: &ShellClient,
         options: ScreenshotOptions,
+        call: Instant,
+        caught_up: Option<CatchUp>,
     ) -> Result<Screenshot> {
-        let call = Instant::now();
         self.ensure_open()?;
         let window_frame = match options.window {
             Some(id) => {
@@ -345,10 +372,12 @@ impl Capture {
         let (monitor, region) = resolve_target(&self.monitors, &options, window_frame)?;
         let stream = &self.streams[monitor];
 
-        let settled = if options.settle {
-            Some(wait_settled(stream, call, QUIET, SETTLE_LIMIT).await?)
-        } else {
-            None
+        let settled = match (options.settle, caught_up) {
+            (true, Some(CatchUp::Done { quiet })) => {
+                Some(wait_settled(stream, call, Instant::now(), quiet, SETTLE_LIMIT).await?)
+            }
+            (true, _) => Some(false),
+            (false, _) => None,
         };
         self.ensure_open()?;
         if let Some(reason) = stream.failure() {
@@ -386,27 +415,50 @@ impl Capture {
         })
     }
 
-    /// Waits until a monitor showed no new frame for `quiet`, at most `timeout` from now.
-    /// Returns whether it did. A frame from before the call does not count.
-    pub async fn wait_still(
+    /// The index of the monitor that [`Self::wait_still_after`] watches: the one asked for, or the
+    /// primary one.
+    pub fn still_monitor(&self, monitor: Option<usize>) -> Result<usize> {
+        self.ensure_open()?;
+        match monitor {
+            Some(i) if i < self.monitors.len() => Ok(i),
+            Some(i) => Err(Error::InvalidArgument(format!(
+                "monitor {i} does not exist; the desktop has {}",
+                self.monitors.len()
+            ))),
+            None => Ok(self.monitors.iter().position(|m| m.primary).unwrap_or(0)),
+        }
+    }
+
+    /// Waits until a monitor showed no new frame for `quiet`, at most `timeout` from `call`,
+    /// which is when the caller began to make apps and the Shell catch up. `quiet` counts,
+    /// whatever `caught_up` says; a caller that is behind gets `false`.
+    pub async fn wait_still_after(
         &self,
-        monitor: Option<usize>,
+        index: usize,
+        call: Instant,
         quiet: Duration,
         timeout: Duration,
+        caught_up: Option<CatchUp>,
     ) -> Result<bool> {
-        let call = Instant::now();
         self.ensure_open()?;
-        let index = match monitor {
-            Some(i) if i < self.monitors.len() => i,
-            Some(i) => {
-                return Err(Error::InvalidArgument(format!(
-                    "monitor {i} does not exist; the desktop has {}",
-                    self.monitors.len()
-                )));
-            }
-            None => self.monitors.iter().position(|m| m.primary).unwrap_or(0),
-        };
-        wait_settled(&self.streams[index], call, quiet, timeout).await
+        match caught_up {
+            Some(CatchUp::Behind) => Ok(false),
+            _ => wait_settled(&self.streams[index], call, Instant::now(), quiet, timeout).await,
+        }
+    }
+
+    /// The monitor and the logical region that a screenshot with these options captures.
+    pub fn target(
+        &self,
+        options: &ScreenshotOptions,
+        window_frame: Option<Rect>,
+    ) -> Result<(usize, Rect)> {
+        resolve_target(&self.monitors, options, window_frame)
+    }
+
+    /// The logical rectangle of a monitor.
+    pub fn monitor_rect(&self, index: usize) -> Rect {
+        Rect::from(&self.monitors[index])
     }
 
     /// Converts a pixel of an earlier screenshot to logical desktop pixels, for pointer
@@ -426,6 +478,7 @@ mod tests {
 
     fn step(base: Instant, last: Option<u64>, now: u64) -> Step {
         settle_step(
+            base,
             base,
             last.map(|ms| at(base, ms)),
             at(base, now),
@@ -447,7 +500,7 @@ mod tests {
         let base = Instant::now() + Duration::from_secs(10);
         let old = Some(base - Duration::from_millis(30));
         assert_eq!(
-            settle_step(base, old, base, QUIET, SETTLE_LIMIT),
+            settle_step(base, base, old, base, QUIET, SETTLE_LIMIT),
             Step::Wait(at(base, 100))
         );
     }
@@ -490,6 +543,44 @@ mod tests {
             }
         };
         assert_eq!(outcome, (Step::Settled, 190));
+    }
+
+    #[test]
+    fn quiet_time_is_counted_from_the_moment_that_apps_caught_up_but_the_limit_from_the_call() {
+        let call = Instant::now();
+        let caught_up = at(call, 300);
+        // A frame that came while apps caught up does not count, so nothing is settled yet.
+        let frame = Some(at(call, 250));
+        let step = |now| settle_step(call, caught_up, frame, at(call, now), QUIET, SETTLE_LIMIT);
+        assert_eq!(step(300), Step::Wait(at(call, 400)));
+        assert_eq!(step(399), Step::Wait(at(call, 400)));
+        assert_eq!(step(400), Step::Settled);
+        // A frame after it does.
+        let late = Some(at(call, 350));
+        assert_eq!(
+            settle_step(call, caught_up, late, at(call, 400), QUIET, SETTLE_LIMIT),
+            Step::Wait(at(call, 450))
+        );
+        // The limit still ends at one second after the call.
+        let late = Some(at(call, 990));
+        assert_eq!(
+            settle_step(call, caught_up, late, at(call, 1000), QUIET, SETTLE_LIMIT),
+            Step::TimedOut
+        );
+    }
+
+    #[test]
+    fn the_quiet_time_grows_with_the_slowest_round_trip_between_two_bounds() {
+        let ms = Duration::from_millis;
+        assert_eq!(quiet_for(&[]), QUIET);
+        assert_eq!(
+            quiet_for(&[ms(2), ms(5)]),
+            QUIET,
+            "a fast machine keeps 100 ms"
+        );
+        assert_eq!(quiet_for(&[ms(33)]), ms(100));
+        assert_eq!(quiet_for(&[ms(10), ms(60), ms(20)]), ms(180));
+        assert_eq!(quiet_for(&[ms(1000)]), QUIET_MAX, "and the time has a cap");
     }
 
     fn monitor(x: i32, width: i32, height: i32, scale: f64, primary: bool) -> Monitor {

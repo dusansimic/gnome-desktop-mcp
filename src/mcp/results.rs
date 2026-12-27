@@ -15,6 +15,7 @@ use crate::capture::record::{RecordingInfo, RecordingState, StopReason};
 use crate::desktop::{AppLaunch, AppState, PointerInfo, Status};
 use crate::mutter::Monitor;
 use crate::shell::Window;
+use crate::ui::{Element, Found};
 
 /// A tool result before it is sent: the data, and the content blocks that carry it.
 #[derive(Debug)]
@@ -201,6 +202,129 @@ pub struct OpenOut {
 pub struct PointOut {
     pub x: i32,
     pub y: i32,
+    /// The element that was aimed at, when an element was given instead of a point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element: Option<ElementRefOut>,
+}
+
+impl PointOut {
+    pub fn at(x: i32, y: i32) -> Self {
+        Self {
+            x,
+            y,
+            element: None,
+        }
+    }
+
+    pub fn on(mut self, element: Option<&Element>) -> Self {
+        self.element = element.map(ElementRefOut::from);
+        self
+    }
+}
+
+/// Enough of an element to see which one it was.
+#[derive(Debug, Serialize)]
+pub struct ElementRefOut {
+    pub id: String,
+    pub role: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+impl From<&Element> for ElementRefOut {
+    fn from(e: &Element) -> Self {
+        Self {
+            id: e.id.clone(),
+            role: e.role.name(),
+            name: e.name.clone(),
+        }
+    }
+}
+
+/// An element of the accessibility tree. Name and text come from the app: untrusted.
+#[derive(Debug, Serialize)]
+pub struct ElementOut {
+    /// Valid while the element exists.
+    pub id: String,
+    pub role: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Text of a text field or label, cut to 200 characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text_truncated: bool,
+    /// A password field: its text is never read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text_hidden: bool,
+    /// Those of enabled, showing, focused, checked, pressed, expanded, editable, selected.
+    pub states: Vec<&'static str>,
+    /// The window it is in; null if that is not known.
+    pub window_id: Option<u64>,
+    /// Visible part, in logical desktop pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rect: Option<RectOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center: Option<PointOut>,
+    /// Why there is no rect: no_window, ambiguous_window, no_geometry or popup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_rect: Option<&'static str>,
+}
+
+impl From<&Element> for ElementOut {
+    fn from(e: &Element) -> Self {
+        let rect = e.rect.ok();
+        Self {
+            id: e.id.clone(),
+            role: e.role.name(),
+            name: e.name.clone(),
+            text: e.text.as_ref().map(|t| t.text.clone()),
+            text_truncated: e.text.as_ref().is_some_and(|t| t.truncated),
+            text_hidden: e.text_hidden,
+            states: e.states.names(),
+            window_id: e.window_id,
+            rect: rect.map(RectOut::from),
+            center: e.centre().map(|(x, y)| PointOut::at(x, y)),
+            no_rect: e.rect.err().map(|why| why.reason()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct TimedOutOut {
+    pub pid: u32,
+    pub window_ids: Vec<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FindOut {
+    pub elements: Vec<ElementOut>,
+    /// More elements match than are listed.
+    pub truncated: bool,
+    /// Apps that did not answer in time. The others were searched.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub timed_out: Vec<TimedOutOut>,
+    /// depth or nodes: a limit cut the search of part of a window.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits_hit: Vec<&'static str>,
+}
+
+impl From<&Found> for FindOut {
+    fn from(f: &Found) -> Self {
+        Self {
+            elements: f.elements.iter().map(ElementOut::from).collect(),
+            truncated: f.truncated,
+            timed_out: f
+                .timed_out
+                .iter()
+                .map(|t| TimedOutOut {
+                    pid: t.pid,
+                    window_ids: t.window_ids.clone(),
+                })
+                .collect(),
+            limits_hit: f.limits_hit.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -217,10 +341,7 @@ impl From<&Status> for StatusOut {
         Self {
             monitors: monitors(&s.monitors),
             windows: s.windows.iter().map(WindowOut::from).collect(),
-            pointer: PointOut {
-                x: s.pointer.0,
-                y: s.pointer.1,
-            },
+            pointer: PointOut::at(s.pointer.0, s.pointer.1),
             recordings: s.recordings.iter().map(RecordingOut::from).collect(),
         }
     }
@@ -362,6 +483,8 @@ pub struct WaitOut {
     pub elapsed: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element: Option<ElementOut>,
 }
 
 /// `file:///path` with the characters that a URI cannot hold written as `%XX`.
@@ -384,6 +507,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::ui::geometry::Unknown;
+    use crate::ui::roles::{Role, States};
+    use crate::ui::tree::Text;
 
     #[test]
     fn durations_are_whole_milliseconds() {
@@ -470,5 +596,105 @@ mod tests {
         let value = serde_json::to_value(LaunchOut::from(&running)).unwrap();
         assert_eq!(value["running"], true);
         assert!(value.get("exit_code").is_none());
+    }
+
+    fn element(role: &str, name: &str, rect: Result<Rect, Unknown>, hidden: bool) -> Element {
+        Element {
+            id: "tok@:1.4~abc".into(),
+            role: Role::parse(role).unwrap(),
+            name: name.into(),
+            text: None,
+            text_hidden: hidden,
+            states: States::from_words(&[(1 << 25) | (1 << 24) | (1 << 12)]),
+            window_id: Some(5),
+            surface: Some(5),
+            rect,
+        }
+    }
+
+    #[test]
+    fn an_element_is_listed_with_its_rectangle_and_centre() {
+        let e = element("push button", "OK", Ok(Rect::new(10, 20, 100, 30)), false);
+        let out = serde_json::to_value(ElementOut::from(&e)).unwrap();
+        assert_eq!(
+            out,
+            json!({
+                "id": "tok@:1.4~abc",
+                "role": "button",
+                "name": "OK",
+                "states": ["enabled", "showing", "focused"],
+                "window_id": 5,
+                "rect": {"x": 10, "y": 20, "width": 100, "height": 30},
+                "center": {"x": 60, "y": 35},
+            })
+        );
+    }
+
+    #[test]
+    fn an_element_without_a_position_says_why_and_a_password_has_a_marker() {
+        let e = element("password text", "", Err(Unknown::AmbiguousWindow), true);
+        let out = serde_json::to_value(ElementOut::from(&e)).unwrap();
+        assert_eq!(out["no_rect"], "ambiguous_window");
+        assert_eq!(out["text_hidden"], true);
+        for absent in ["rect", "center", "text", "name"] {
+            assert!(out.get(absent).is_none(), "{absent}: {out}");
+        }
+        assert_eq!(out["role"], "password text");
+    }
+
+    #[test]
+    fn a_cut_text_is_marked() {
+        let mut e = element("label", "x", Ok(Rect::new(0, 0, 4, 4)), false);
+        e.text = Some(Text {
+            text: "abc".into(),
+            truncated: true,
+        });
+        let out = serde_json::to_value(ElementOut::from(&e)).unwrap();
+        assert_eq!(
+            (&out["text"], &out["text_truncated"]),
+            (&json!("abc"), &json!(true))
+        );
+    }
+
+    #[test]
+    fn a_search_reports_what_stopped_it_and_nothing_else() {
+        let found = Found {
+            elements: vec![],
+            truncated: false,
+            timed_out: vec![],
+            limits_hit: vec![],
+            nodes_visited: 5,
+            elapsed: Duration::from_millis(3),
+            windows: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(FindOut::from(&found)).unwrap(),
+            json!({"elements": [], "truncated": false})
+        );
+        let found = Found {
+            truncated: true,
+            timed_out: vec![crate::ui::TimedOut {
+                pid: 9,
+                window_ids: vec![1, 2],
+            }],
+            limits_hit: vec!["depth"],
+            ..found
+        };
+        let out = serde_json::to_value(FindOut::from(&found)).unwrap();
+        assert_eq!(out["truncated"], true);
+        assert_eq!(out["timed_out"], json!([{"pid": 9, "window_ids": [1, 2]}]));
+        assert_eq!(out["limits_hit"], json!(["depth"]));
+    }
+
+    #[test]
+    fn a_point_names_the_element_that_it_was_worked_out_from() {
+        let plain = serde_json::to_value(PointOut::at(3, 4)).unwrap();
+        assert_eq!(plain, json!({"x": 3, "y": 4}));
+        let e = element("button", "OK", Ok(Rect::new(0, 0, 2, 2)), false);
+        let on = serde_json::to_value(PointOut::at(3, 4).on(Some(&e))).unwrap();
+        assert_eq!(
+            on["element"],
+            json!({"id": "tok@:1.4~abc", "role": "button", "name": "OK"})
+        );
     }
 }

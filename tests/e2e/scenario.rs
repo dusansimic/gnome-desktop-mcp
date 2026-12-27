@@ -10,7 +10,7 @@ use tempfile::tempdir;
 use crate::client::{Flavor, Server};
 use crate::fixture::Fixture;
 
-const TOOLS: [&str; 16] = [
+const TOOLS: [&str; 17] = [
     "desktop_open",
     "desktop_status",
     "desktop_close",
@@ -26,6 +26,7 @@ const TOOLS: [&str; 16] = [
     "screenshot",
     "record_start",
     "record_stop",
+    "ui_find",
     "wait_for",
 ];
 

@@ -3,6 +3,18 @@
 
 Every event it receives is appended to the file named by GDM_FIXTURE_LOG as one
 JSON object per line, flushed at once, so tests can assert on what really arrived.
+
+Optional environment, for the tests of accessibility and widget search:
+
+- GDM_FIXTURE_TITLE: the window title (default "GDM Fixture").
+- GDM_FIXTURE_STALL_MS: block the main loop for this long in the click handler of the
+  button, before anything changes. It stands for an app (or a slow machine) that answers
+  late, so a screenshot must not be taken while the app has not drawn the result yet.
+- GDM_FIXTURE_APP_ID: the application id (default dev.dusansimic.GnomeDesktopMcpFixture). Two
+  fixtures with the same id are one app: the second one only opens windows in the first.
+- GDM_FIXTURE_WINDOWS: how many windows to open, all with that title (default 1).
+- GDM_FIXTURE_EXTRAS=1: a row with a password field, a check button, a popover menu and
+  a popover with a button, and a button that makes a label appear and disappear.
 """
 
 import json
@@ -15,9 +27,12 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Graphene", "1.0")
-from gi.repository import Gdk, GLib, Graphene, Gtk
+from gi.repository import Gdk, Gio, GLib, Graphene, Gtk
 
-APP_ID = "dev.dusansimic.GnomeDesktopMcpFixture"
+APP_ID = os.environ.get("GDM_FIXTURE_APP_ID", "dev.dusansimic.GnomeDesktopMcpFixture")
+TITLE = os.environ.get("GDM_FIXTURE_TITLE", "GDM Fixture")
+EXTRAS = os.environ.get("GDM_FIXTURE_EXTRAS") == "1"
+PASSWORD = "s3cret-pa55word"
 
 # The indicator is red until the button was pressed an odd number of times, then green.
 # Screenshot tests look at its pixels.
@@ -40,7 +55,7 @@ class EventLog:
 
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app, log):
-        super().__init__(application=app, title="GDM Fixture")
+        super().__init__(application=app, title=TITLE)
         self.log = log
         self.set_default_size(640, 480)
 
@@ -98,6 +113,8 @@ class Window(Gtk.ApplicationWindow):
             "drop-target": self.drop_label,
             "scroll-area": self.scrolled,
         }
+        if EXTRAS:
+            self._build_extras(box)
         self._last_bounds = None
         self.add_tick_callback(self._report_when_laid_out)
 
@@ -127,6 +144,9 @@ class Window(Gtk.ApplicationWindow):
         return GLib.SOURCE_CONTINUE
 
     def on_button_clicked(self, _button):
+        stall = int(os.environ.get("GDM_FIXTURE_STALL_MS", "0"))
+        if stall:
+            time.sleep(stall / 1000)
         self.clicks += 1
         self.label.set_text(f"clicked {self.clicks}")
         if self.clicks % 2:
@@ -266,6 +286,91 @@ class Window(Gtk.ApplicationWindow):
         self.log.write("drop", widget="drop-target", value=value, x=x, y=y)
         return True
 
+    def _build_extras(self, box):
+        """Widgets for accessibility tests, only built when GDM_FIXTURE_EXTRAS is set."""
+        row = Gtk.Box(spacing=8)
+
+        self.password = Gtk.PasswordEntry(show_peek_icon=False)
+        self.password.set_name("password-entry")
+        self.password.set_text(PASSWORD)
+        row.append(self.password)
+
+        self.hidden_entry = Gtk.Entry(visibility=False)
+        self.hidden_entry.set_name("hidden-entry")
+        self.hidden_entry.set_text(PASSWORD)
+        row.append(self.hidden_entry)
+
+        check = Gtk.CheckButton(label="Check me")
+        check.set_name("check-button")
+        check.connect(
+            "toggled", lambda c: self.log.write("check", active=c.get_active())
+        )
+        row.append(check)
+        box.append(row)
+
+        row = Gtk.Box(spacing=8)
+        # A popover menu is built from a model; its items are surfaces of their own.
+        model = Gio.Menu()
+        model.append("First item", "win.first")
+        model.append("Second item", "win.second")
+        for name in ("first", "second"):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", self._on_menu_item, name)
+            self.add_action(action)
+        self.menu_button = Gtk.MenuButton(label="Menu", menu_model=model)
+        self.menu_button.set_name("menu-button")
+        row.append(self.menu_button)
+
+        popover = Gtk.Popover()
+        inside = Gtk.Button(label="Inside popover")
+        inside.set_name("popover-button")
+        inside.connect(
+            "clicked", lambda b: self.log.write("popover-click", widget="inside")
+        )
+        popover.set_child(inside)
+        self.popover_button = Gtk.MenuButton(label="Popover", popover=popover)
+        self.popover_button.set_name("popover-toggle")
+        row.append(self.popover_button)
+
+        # Makes a label appear after a moment, and removes it again a while later.
+        self.spawn_button = Gtk.Button(label="Spawn label")
+        self.spawn_button.set_name("spawn-button")
+        self.spawn_button.connect("clicked", self._on_spawn)
+        row.append(self.spawn_button)
+        self.spawn_box = Gtk.Box()
+        row.append(self.spawn_box)
+        box.append(row)
+        self._widgets.update(
+            {
+                "password-entry": self.password,
+                "hidden-entry": self.hidden_entry,
+                "check-button": check,
+                "menu-button": self.menu_button,
+                "popover-toggle": self.popover_button,
+                "spawn-button": self.spawn_button,
+            }
+        )
+
+    def _on_menu_item(self, _action, _param, name):
+        self.log.write("menu", item=name)
+        self.label.set_text(f"menu {name}")
+
+    def _on_spawn(self, _button):
+        def show():
+            label = Gtk.Label(label="Spawned label")
+            label.set_name("spawned-label")
+            self.spawn_box.append(label)
+            self.log.write("spawn", shown=True)
+            GLib.timeout_add(1500, hide, label)
+            return GLib.SOURCE_REMOVE
+
+        def hide(label):
+            self.spawn_box.remove(label)
+            self.log.write("spawn", shown=False)
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add(700, show)
+
     def _build_scroll_area(self, box):
         listbox = Gtk.ListBox()
         listbox.set_name("scroll-list")
@@ -297,8 +402,9 @@ class App(Gtk.Application):
         self.log = log
 
     def do_activate(self):
-        window = Window(self, self.log)
-        window.present()
+        count = int(os.environ.get("GDM_FIXTURE_WINDOWS", "1"))
+        for _ in range(count):
+            Window(self, self.log).present()
 
 
 def main():

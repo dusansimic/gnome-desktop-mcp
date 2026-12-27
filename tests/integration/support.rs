@@ -312,16 +312,44 @@ pub async fn eventually<T>(
     }
 }
 
+pub fn pid_of(pid: u32) -> rustix::process::Pid {
+    rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap()
+}
+
+/// Continues a stopped process, also when the test fails. Only for a pid that the test
+/// started.
+pub struct Stopped(u32);
+
+impl Stopped {
+    pub fn new(pid: u32) -> Self {
+        rustix::process::kill_process(pid_of(pid), rustix::process::Signal::STOP).unwrap();
+        Self(pid)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = rustix::process::kill_process(pid_of(self.0), rustix::process::Signal::CONT);
+    }
+}
+
 /// The GTK fixture app and its event log.
 pub struct Fixture {
     log: PathBuf,
     /// Widget bounds, relative to the window: `[x, y, width, height]`.
     bounds: Value,
     pub window: Window,
+    /// The process of the app, which the test started.
+    pub pid: u32,
 }
 
 impl Fixture {
     pub async fn launch(desktop: &Desktop) -> Self {
+        Self::launch_with(desktop, &[]).await
+    }
+
+    /// Like [`Self::launch`], with more environment for the fixture (see its docstring).
+    pub async fn launch_with(desktop: &Desktop, extra_env: &[(&str, &str)]) -> Self {
         let log = desktop.log_dir().join("fixture.jsonl");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/app.py");
         let command = vec![
@@ -329,7 +357,12 @@ impl Fixture {
             "/usr/bin/python3".to_owned(),
             script.display().to_string(),
         ];
-        let env = vec![("GDM_FIXTURE_LOG".to_owned(), log.display().to_string())];
+        let mut env = vec![("GDM_FIXTURE_LOG".to_owned(), log.display().to_string())];
+        env.extend(
+            extra_env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
         let launched = desktop
             .launch(&command, None, &env)
             .unwrap_or_else(|e| panic!("could not launch the fixture: {e}"));
@@ -339,6 +372,7 @@ impl Fixture {
             log,
             bounds: Value::Null,
             window: placeholder_window(),
+            pid: launched.pid,
         };
         // The window is placed and resized after it appears, so wait until neither the
         // layout it reports nor its frame has changed for a while.

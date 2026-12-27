@@ -15,9 +15,11 @@ use crate::capture::Rect;
 use crate::capture::record::RecordOptions;
 use crate::capture::screenshot::ScreenshotOptions;
 use crate::desktop::wait::{self, Condition};
-use crate::desktop::{AppTarget, DesktopOptions};
+use crate::desktop::{AppTarget, DesktopOptions, Spot};
 use crate::error::{Error, Result};
 use crate::input::{Button, Modifier, Scroll, TypeMethod, TypeOptions};
+use crate::ui::query::DEFAULT_RESULTS;
+use crate::ui::{FindOptions, Query, Target};
 
 fn bad<T>(message: impl Into<String>) -> Result<T> {
     Err(Error::InvalidArgument(message.into()))
@@ -84,6 +86,106 @@ fn default_frames() -> usize {
 
 fn default_drag() -> f64 {
     0.5
+}
+
+fn default_results() -> usize {
+    DEFAULT_RESULTS
+}
+
+/// An element: by the id that ui_find gave, or by filters that are evaluated when it is used.
+/// Each use describes it, so that the schema does not repeat the same words.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ElementArg {
+    pub id: Option<String>,
+    pub window_id: Option<u64>,
+    pub role: Option<String>,
+    pub name: Option<String>,
+    pub text: Option<String>,
+}
+
+impl ElementArg {
+    pub fn target(&self) -> Result<Target> {
+        let query = Query {
+            window_id: self.window_id,
+            role: self.role.clone(),
+            name: self.name.clone(),
+            text: self.text.clone(),
+        };
+        let target = match &self.id {
+            Some(_) if query != Query::default() => {
+                return bad("give the element as an id, or as filters, not both");
+            }
+            Some(id) => Target::Id(id.clone()),
+            None => Target::Query(query),
+        };
+        target.validate()?;
+        Ok(target)
+    }
+}
+
+/// A point, or an element, from the arguments of a tool that aims the pointer.
+fn spot(
+    x: Option<f64>,
+    y: Option<f64>,
+    shot_id: Option<u64>,
+    element: Option<&ElementArg>,
+) -> Result<Spot> {
+    match (x, y, element) {
+        (Some(x), Some(y), None) => Ok(Spot::Point { x, y, shot_id }),
+        (None, None, Some(element)) if shot_id.is_none() => Ok(Spot::Element(element.target()?)),
+        (None, None, Some(_)) => bad("shot_id goes with x and y, not with an element"),
+        (_, _, Some(_)) => bad("give x and y, or an element, not both"),
+        (Some(_), None, None) | (None, Some(_), None) => bad("give both x and y"),
+        (None, None, None) => bad("give x and y, or an element"),
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UiFindArgs {
+    /// Id from desktop_open.
+    pub desktop_id: String,
+    /// Only this window (and its popups), from desktop_status.
+    pub window_id: Option<u64>,
+    /// Role: button, toggle button, text, label, check box, menu item, list item... Give at least one filter.
+    pub role: Option<String>,
+    /// Part of the accessible name, ignoring case.
+    pub name: Option<String>,
+    /// Part of the text of a text field or label, ignoring case.
+    pub text: Option<String>,
+    /// Also elements that are not showing.
+    #[serde(default)]
+    pub include_hidden: bool,
+    /// Most results to return.
+    #[serde(default = "default_results")]
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: usize,
+}
+
+impl UiFindArgs {
+    pub fn query(&self) -> Query {
+        Query {
+            window_id: self.window_id,
+            role: self.role.clone(),
+            name: self.name.clone(),
+            text: self.text.clone(),
+        }
+    }
+
+    pub fn options(&self) -> FindOptions {
+        FindOptions {
+            include_hidden: self.include_hidden,
+            limit: self.limit,
+        }
+    }
+
+    /// Checked before the desktop is looked up, like the other arguments.
+    pub fn check(&self) -> Result<()> {
+        self.query().validate_for_search()?;
+        self.query().compile(self.include_hidden)?;
+        self.options().validate()
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -190,18 +292,24 @@ pub struct PointerMoveArgs {
     pub desktop_id: String,
     /// Logical pixels from the left, or image pixels if shot_id is given.
     #[schemars(range(min = 0.0))]
-    pub x: f64,
+    pub x: Option<f64>,
     /// Logical pixels from the top, or image pixels if shot_id is given.
     #[schemars(range(min = 0.0))]
-    pub y: f64,
+    pub y: Option<f64>,
     /// Screenshot that x and y refer to.
     pub shot_id: Option<u64>,
+    /// Instead of x, y: an element, by id from ui_find or by filters window_id, role, name, text.
+    pub element: Option<ElementArg>,
     /// Seconds to take for the move, 0 to 30. Default: jump.
     #[schemars(range(min = 0.0, max = 30.0))]
     pub duration: Option<f64>,
 }
 
 impl PointerMoveArgs {
+    pub fn spot(&self) -> Result<Spot> {
+        spot(self.x, self.y, self.shot_id, self.element.as_ref())
+    }
+
     pub fn duration(&self) -> Result<Option<Duration>> {
         self.duration
             .map(|d| seconds("duration", d, 30.0))
@@ -257,12 +365,14 @@ pub struct PointerClickArgs {
     pub desktop_id: String,
     /// Logical pixels from the left, or image pixels if shot_id is given.
     #[schemars(range(min = 0.0))]
-    pub x: f64,
+    pub x: Option<f64>,
     /// Logical pixels from the top, or image pixels if shot_id is given.
     #[schemars(range(min = 0.0))]
-    pub y: f64,
+    pub y: Option<f64>,
     /// Screenshot that x and y refer to.
     pub shot_id: Option<u64>,
+    /// Instead of x, y: an element, by id from ui_find or by filters window_id, role, name, text.
+    pub element: Option<ElementArg>,
     #[serde(default)]
     pub button: ButtonArg,
     /// 2 is a double click.
@@ -275,6 +385,10 @@ pub struct PointerClickArgs {
 }
 
 impl PointerClickArgs {
+    pub fn spot(&self) -> Result<Spot> {
+        spot(self.x, self.y, self.shot_id, self.element.as_ref())
+    }
+
     pub fn modifiers(&self) -> Vec<Modifier> {
         self.modifiers.iter().map(|&m| m.into()).collect()
     }
@@ -293,10 +407,20 @@ impl PointerClickArgs {
 pub struct PointArg {
     /// Logical pixels from the left, or image pixels if shot_id is given.
     #[schemars(range(min = 0.0))]
-    pub x: f64,
+    pub x: Option<f64>,
     /// Logical pixels from the top, or image pixels if shot_id is given.
     #[schemars(range(min = 0.0))]
-    pub y: f64,
+    pub y: Option<f64>,
+    /// Instead of x, y: an element, as in pointer_click.
+    pub element: Option<ElementArg>,
+}
+
+impl PointArg {
+    fn spot(&self, shot_id: Option<u64>) -> Result<Spot> {
+        // The screenshot belongs to the ends that are points.
+        let shot_id = self.element.is_none().then_some(shot_id).flatten();
+        spot(self.x, self.y, shot_id, self.element.as_ref())
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -319,6 +443,10 @@ pub struct PointerDragArgs {
 }
 
 impl PointerDragArgs {
+    pub fn spots(&self) -> Result<(Spot, Spot)> {
+        Ok((self.from.spot(self.shot_id)?, self.to.spot(self.shot_id)?))
+    }
+
     pub fn duration(&self) -> Result<Duration> {
         seconds("duration", self.duration, 30.0)
     }
@@ -344,6 +472,8 @@ pub struct PointerScrollArgs {
     pub y: Option<f64>,
     /// Screenshot that x and y refer to.
     pub shot_id: Option<u64>,
+    /// Instead of x, y: an element, as in pointer_click.
+    pub element: Option<ElementArg>,
     /// Horizontal amount; positive scrolls right.
     #[serde(default)]
     pub dx: f64,
@@ -359,11 +489,13 @@ pub struct PointerScrollArgs {
 const MAX_SCROLL: f64 = 10_000.0;
 
 impl PointerScrollArgs {
-    pub fn at(&self) -> Result<Option<(f64, f64)>> {
-        match (self.x, self.y) {
-            (Some(x), Some(y)) => Ok(Some((x, y))),
-            (None, None) => Ok(None),
-            _ => bad("give both x and y, or neither"),
+    /// Where to scroll, if the caller said.
+    pub fn spot(&self) -> Result<Option<Spot>> {
+        match (self.x, self.y, &self.element) {
+            (None, None, None) if self.shot_id.is_none() => Ok(None),
+            (Some(_), None, None) | (None, Some(_), None) => bad("give both x and y, or neither"),
+            (None, None, None) => bad("shot_id goes with x and y"),
+            (x, y, element) => spot(x, y, self.shot_id, element.as_ref()).map(Some),
         }
     }
 
@@ -554,6 +686,14 @@ pub struct WaitForArgs {
     /// Wait until the monitor showed no new frame for this many milliseconds.
     #[schemars(range(min = 1, max = 25000))]
     pub still_ms: Option<u64>,
+    /// Wait until the window with this id is gone.
+    pub window_gone: Option<u64>,
+    /// Wait until an element with these filters (window_id, role, name, text) is showing.
+    pub element_appears: Option<ElementArg>,
+    /// Wait until this element (id, or filters) is not showing any more.
+    pub element_gone: Option<ElementArg>,
+    /// Wait until the text of an element contains a string.
+    pub element_text: Option<ElementTextArg>,
     /// Monitor index for still_ms. Default: the primary monitor.
     pub monitor: Option<usize>,
     /// Seconds to wait at most, 0 to 25.
@@ -562,31 +702,71 @@ pub struct WaitForArgs {
     pub timeout: f64,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ElementTextArg {
+    /// Id or filters. If several match, one of them is enough.
+    pub element: ElementArg,
+    /// What its text must contain, ignoring case.
+    pub contains: String,
+}
+
 impl WaitForArgs {
     pub fn timeout(&self) -> Result<Duration> {
         seconds("timeout", self.timeout, wait::MAX_TIMEOUT.as_secs_f64())
     }
 
-    /// Exactly one condition: a window, or stillness.
+    /// Exactly one condition: a window, stillness, or something about an element.
     pub fn condition(&self) -> Result<Condition> {
         let window = self.window_title.is_some() || self.window_app_id.is_some();
-        match (window, self.still_ms) {
-            (true, None) => {
-                if self.monitor.is_some() {
-                    return bad("monitor only goes with still_ms");
-                }
-                Ok(Condition::Window {
-                    title: self.window_title.clone(),
-                    app_id: self.window_app_id.clone(),
-                })
+        let given = [
+            window,
+            self.still_ms.is_some(),
+            self.window_gone.is_some(),
+            self.element_appears.is_some(),
+            self.element_gone.is_some(),
+            self.element_text.is_some(),
+        ];
+        match given.iter().filter(|g| **g).count() {
+            0 => {
+                return bad(
+                    "give a condition: window_title, window_app_id, still_ms, window_gone, element_appears, element_gone or element_text",
+                );
             }
-            (false, Some(ms)) => Ok(Condition::Still {
+            1 => {}
+            _ => return bad("give one condition only"),
+        }
+        if self.monitor.is_some() && self.still_ms.is_none() {
+            return bad("monitor only goes with still_ms");
+        }
+        if let Some(ms) = self.still_ms {
+            return Ok(Condition::Still {
                 monitor: self.monitor,
                 quiet: Duration::from_millis(ms),
-            }),
-            (true, Some(_)) => bad("give one condition: a window (title or app id) or still_ms"),
-            (false, None) => bad("give a condition: window_title, window_app_id or still_ms"),
+            });
         }
+        if let Some(window_id) = self.window_gone {
+            return Ok(Condition::WindowGone { window_id });
+        }
+        if let Some(element) = &self.element_appears {
+            return match element.target()? {
+                Target::Query(query) => Ok(Condition::ElementAppears(query)),
+                Target::Id(_) => bad("element_appears takes filters, not an id"),
+            };
+        }
+        if let Some(element) = &self.element_gone {
+            return Ok(Condition::ElementGone(element.target()?));
+        }
+        if let Some(text) = &self.element_text {
+            return Ok(Condition::ElementText {
+                target: text.element.target()?,
+                contains: text.contains.clone(),
+            });
+        }
+        Ok(Condition::Window {
+            title: self.window_title.clone(),
+            app_id: self.window_app_id.clone(),
+        })
     }
 }
 
@@ -677,8 +857,14 @@ mod tests {
     fn unknown_and_missing_fields_are_named() {
         let message = fails::<PointerMoveArgs>(json!({"desktop_id": "d", "x": 1, "y": 2, "z": 3}));
         assert!(message.contains("unknown field `z`"), "{message}");
-        let message = fails::<PointerMoveArgs>(json!({"desktop_id": "d", "x": 1}));
-        assert!(message.contains("missing field `y`"), "{message}");
+        // A lone x parses, and is refused when the point is worked out.
+        let half: PointerMoveArgs = parse(json!({"desktop_id": "d", "x": 1}));
+        assert!(
+            half.spot()
+                .unwrap_err()
+                .to_string()
+                .contains("both x and y")
+        );
         let message = fails::<PointerMoveArgs>(json!({"desktop_id": "d", "x": "1", "y": 2}));
         assert!(message.contains("invalid type: string"), "{message}");
         let message = fails::<PointerClickArgs>(
@@ -758,16 +944,28 @@ mod tests {
     fn scrolling_needs_both_coordinates_or_none_and_a_real_amount() {
         let scroll = |v| parse::<PointerScrollArgs>(v);
         let args = scroll(json!({"desktop_id": "d", "dy": 3}));
-        assert_eq!(args.at().unwrap(), None);
+        assert_eq!(args.spot().unwrap(), None);
         assert_eq!(args.amount().unwrap(), Scroll::Steps { dx: 0, dy: 3 });
         let args = scroll(json!({"desktop_id": "d", "x": 5, "y": 6, "dx": -2, "dy": 1.0}));
-        assert_eq!(args.at().unwrap(), Some((5.0, 6.0)));
+        assert_eq!(
+            args.spot().unwrap(),
+            Some(Spot::Point {
+                x: 5.0,
+                y: 6.0,
+                shot_id: None
+            })
+        );
         assert_eq!(args.amount().unwrap(), Scroll::Steps { dx: -2, dy: 1 });
         let args = scroll(json!({"desktop_id": "d", "dy": 12.5, "unit": "pixels"}));
         assert_eq!(args.amount().unwrap(), Scroll::Pixels { dx: 0.0, dy: 12.5 });
         assert!(
             scroll(json!({"desktop_id": "d", "x": 5, "dy": 1}))
-                .at()
+                .spot()
+                .is_err()
+        );
+        assert!(
+            scroll(json!({"desktop_id": "d", "shot_id": 3, "dy": 1}))
+                .spot()
                 .is_err()
         );
         assert!(
@@ -894,5 +1092,197 @@ mod tests {
                 .timeout()
                 .is_err()
         );
+    }
+    fn query(role: &str, name: &str) -> Query {
+        Query {
+            role: Some(role.into()),
+            name: Some(name.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_element_is_an_id_or_filters_never_both() {
+        let by_id: ElementArg = parse(json!({"id": "abc"}));
+        assert_eq!(by_id.target().unwrap(), Target::Id("abc".into()));
+        let by_query: ElementArg = parse(json!({"role": "push button", "name": "Save"}));
+        assert_eq!(
+            by_query.target().unwrap(),
+            Target::Query(query("push button", "Save"))
+        );
+        for bad in [
+            json!({}),
+            json!({"window_id": 3}),
+            json!({"id": "abc", "name": "Save"}),
+            json!({"id": ""}),
+            json!({"role": "no such role"}),
+        ] {
+            let arg: ElementArg = parse(bad.clone());
+            assert_eq!(
+                arg.target().unwrap_err().code(),
+                "invalid_argument",
+                "{bad}"
+            );
+        }
+        assert!(fails::<ElementArg>(json!({"nam": "x"})).contains("nam"));
+    }
+
+    #[test]
+    fn ui_find_needs_a_filter_and_a_sensible_limit() {
+        let args: UiFindArgs = parse(json!({"desktop_id": "d", "role": "button"}));
+        assert!(args.check().is_ok());
+        assert_eq!(
+            args.options(),
+            FindOptions {
+                include_hidden: false,
+                limit: 20
+            }
+        );
+        let args: UiFindArgs = parse(json!({"desktop_id": "d", "window_id": 4}));
+        assert!(args.check().is_ok(), "a window alone is a filter");
+        for bad in [
+            json!({"desktop_id": "d"}),
+            json!({"desktop_id": "d", "role": "button", "limit": 0}),
+            json!({"desktop_id": "d", "role": "button", "limit": 101}),
+            json!({"desktop_id": "d", "role": "no such role"}),
+            json!({"desktop_id": "d", "name": ""}),
+        ] {
+            let args: UiFindArgs = parse(bad.clone());
+            assert_eq!(
+                args.check().unwrap_err().code(),
+                "invalid_argument",
+                "{bad}"
+            );
+        }
+        let args: UiFindArgs =
+            parse(json!({"desktop_id": "d", "text": "hi", "include_hidden": true, "limit": 100}));
+        assert_eq!(args.query().text.as_deref(), Some("hi"));
+        assert!(args.options().include_hidden);
+    }
+
+    #[test]
+    fn pointer_tools_take_a_point_or_an_element() {
+        let click: PointerClickArgs = parse(json!({"desktop_id": "d", "x": 1, "y": 2}));
+        assert_eq!(
+            click.spot().unwrap(),
+            Spot::Point {
+                x: 1.0,
+                y: 2.0,
+                shot_id: None
+            }
+        );
+        let click: PointerClickArgs =
+            parse(json!({"desktop_id": "d", "element": {"role": "button", "name": "ok"}}));
+        assert_eq!(
+            click.spot().unwrap(),
+            Spot::Element(Target::Query(query("button", "ok")))
+        );
+        for bad in [
+            json!({"desktop_id": "d"}),
+            json!({"desktop_id": "d", "x": 1}),
+            json!({"desktop_id": "d", "x": 1, "y": 2, "element": {"id": "a"}}),
+            json!({"desktop_id": "d", "shot_id": 1, "element": {"id": "a"}}),
+        ] {
+            let click: PointerClickArgs = parse(bad.clone());
+            assert_eq!(
+                click.spot().unwrap_err().code(),
+                "invalid_argument",
+                "{bad}"
+            );
+        }
+        let moved: PointerMoveArgs =
+            parse(json!({"desktop_id": "d", "element": {"id": "a"}, "duration": 1}));
+        assert_eq!(moved.spot().unwrap(), Spot::Element(Target::Id("a".into())));
+    }
+
+    #[test]
+    fn the_ends_of_a_drag_can_be_points_or_elements_and_the_shot_stays_with_points() {
+        let drag: PointerDragArgs = parse(json!({
+            "desktop_id": "d",
+            "from": {"element": {"role": "label", "name": "drag source"}},
+            "to": {"x": 5, "y": 6},
+            "shot_id": 9,
+        }));
+        let (from, to) = drag.spots().unwrap();
+        assert_eq!(
+            from,
+            Spot::Element(Target::Query(query("label", "drag source")))
+        );
+        assert_eq!(
+            to,
+            Spot::Point {
+                x: 5.0,
+                y: 6.0,
+                shot_id: Some(9)
+            }
+        );
+        let drag: PointerDragArgs = parse(json!({
+            "desktop_id": "d", "from": {"x": 1}, "to": {"x": 5, "y": 6},
+        }));
+        assert_eq!(drag.spots().unwrap_err().code(), "invalid_argument");
+    }
+
+    #[test]
+    fn scrolling_can_aim_at_an_element() {
+        let scroll: PointerScrollArgs =
+            parse(json!({"desktop_id": "d", "element": {"role": "list"}, "dy": 3}));
+        assert_eq!(
+            scroll.spot().unwrap(),
+            Some(Spot::Element(Target::Query(Query {
+                role: Some("list".into()),
+                ..Default::default()
+            })))
+        );
+        let scroll: PointerScrollArgs =
+            parse(json!({"desktop_id": "d", "x": 1, "y": 1, "element": {"role": "list"}}));
+        assert_eq!(scroll.spot().unwrap_err().code(), "invalid_argument");
+    }
+
+    #[test]
+    fn waiting_for_elements_and_windows_takes_exactly_one_condition() {
+        let wait = |value: serde_json::Value| -> Result<Condition> {
+            parse::<WaitForArgs>(value).condition()
+        };
+        assert_eq!(
+            wait(json!({"desktop_id": "d", "window_gone": 7})).unwrap(),
+            Condition::WindowGone { window_id: 7 }
+        );
+        assert_eq!(
+            wait(json!({"desktop_id": "d", "element_appears": {"role": "button", "name": "ok"}}))
+                .unwrap(),
+            Condition::ElementAppears(query("button", "ok"))
+        );
+        assert_eq!(
+            wait(json!({"desktop_id": "d", "element_gone": {"id": "x"}})).unwrap(),
+            Condition::ElementGone(Target::Id("x".into()))
+        );
+        assert_eq!(
+            wait(json!({
+                "desktop_id": "d",
+                "element_text": {"element": {"role": "label"}, "contains": "done"},
+            }))
+            .unwrap(),
+            Condition::ElementText {
+                target: Target::Query(Query {
+                    role: Some("label".into()),
+                    ..Default::default()
+                }),
+                contains: "done".into(),
+            }
+        );
+        for bad in [
+            json!({"desktop_id": "d"}),
+            json!({"desktop_id": "d", "window_gone": 1, "still_ms": 5}),
+            json!({"desktop_id": "d", "window_gone": 1, "window_title": "a"}),
+            json!({"desktop_id": "d", "element_appears": {"id": "x"}}),
+            json!({"desktop_id": "d", "element_appears": {}}),
+            json!({"desktop_id": "d", "window_gone": 1, "monitor": 0}),
+        ] {
+            assert_eq!(
+                wait(bad.clone()).unwrap_err().code(),
+                "invalid_argument",
+                "{bad}"
+            );
+        }
     }
 }

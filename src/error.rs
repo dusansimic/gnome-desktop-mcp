@@ -55,6 +55,16 @@ pub enum Error {
     LaunchFailed(String),
     #[error("the helper extension failed: {0}")]
     Extension(String),
+    #[error("accessibility: {0}")]
+    Accessibility(String),
+    #[error("no element matches {0}")]
+    ElementNotFound(String),
+    #[error("{0}")]
+    ElementAmbiguous(String),
+    #[error("the element {0:?} does not exist any more")]
+    ElementGone(String),
+    #[error("the element cannot be clicked: {0}")]
+    ElementNotClickable(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("timed out after {seconds:.1}s: {what}")]
@@ -111,6 +121,11 @@ impl Error {
             Self::AppNotFound(_) => "app_not_found",
             Self::LaunchFailed(_) => "launch_failed",
             Self::Extension(_) => "extension_failed",
+            Self::Accessibility(_) => "accessibility_failed",
+            Self::ElementNotFound(_) => "element_not_found",
+            Self::ElementAmbiguous(_) => "element_ambiguous",
+            Self::ElementGone(_) => "element_gone",
+            Self::ElementNotClickable(_) => "element_not_clickable",
             Self::InvalidArgument(_) => "invalid_argument",
             Self::Timeout { .. } => "timeout",
             Self::Dbus(_) | Self::DbusFdo(_) => "dbus_error",
@@ -163,6 +178,14 @@ pub(crate) fn examples() -> Vec<(Error, &'static str)> {
             "invalid_key",
         ),
         (Error::Extension("x".into()), "extension_failed"),
+        (Error::Accessibility("x".into()), "accessibility_failed"),
+        (Error::ElementNotFound("x".into()), "element_not_found"),
+        (Error::ElementAmbiguous("x".into()), "element_ambiguous"),
+        (Error::ElementGone("x".into()), "element_gone"),
+        (
+            Error::ElementNotClickable("x".into()),
+            "element_not_clickable",
+        ),
         (Error::InvalidArgument("x".into()), "invalid_argument"),
         (Error::Io(io::Error::other("x")), "io_error"),
         (Error::Dbus(zbus::Error::Failure("x".into())), "dbus_error"),

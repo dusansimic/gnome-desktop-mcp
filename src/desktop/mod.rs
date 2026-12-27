@@ -2,7 +2,9 @@
 //! GNOME Shell; everything after connecting works on any session bus.
 
 mod apps;
+mod catch_up;
 mod config;
+mod elements;
 mod isolated;
 pub mod registry;
 pub mod wait;
@@ -16,8 +18,8 @@ use zbus::Connection;
 
 use crate::capture::Capture;
 use crate::capture::record::{RecordOptions, Recording, RecordingInfo, RecordingStarted};
-use crate::capture::screenshot::{Screenshot, ScreenshotOptions};
 pub use config::DesktopOptions;
+pub use elements::{Aimed, Clicked, Spot};
 use isolated::Isolated;
 pub(crate) use isolated::{random_id, random_token};
 pub use registry::{Closable, Lease, Opened, Registry};
@@ -27,6 +29,7 @@ use crate::error::{CALL_TIMEOUT, Error, Result, within};
 use crate::input::Input;
 use crate::mutter::{Monitor, MonitorStream, MutterSession};
 use crate::shell::{ShellClient, Window, window_at};
+use crate::ui::Ui;
 
 /// How long [`Desktop::launch_app`] waits for the window of a new application.
 pub const APP_WINDOW_WAIT: Duration = Duration::from_secs(5);
@@ -99,6 +102,7 @@ pub struct Desktop {
     // Declared in the order they must go: the session first, the processes last.
     capture: Capture,
     input: Input,
+    ui: Ui,
     conn: Connection,
     isolated: Isolated,
 }
@@ -109,12 +113,17 @@ impl Desktop {
     pub async fn open_isolated(options: DesktopOptions) -> Result<Self> {
         let (isolated, conn) = Isolated::start(&options).await?;
         match connect(&conn).await {
-            Ok((input, capture)) => Ok(Self {
-                capture,
-                input,
-                conn,
-                isolated,
-            }),
+            Ok((input, capture)) => {
+                let token = random_token()?;
+                let ui = Ui::new(conn.clone(), input.shell().clone(), token);
+                Ok(Self {
+                    capture,
+                    input,
+                    ui,
+                    conn,
+                    isolated,
+                })
+            }
             Err(e) => Err(isolated.startup_error(e)),
         }
     }
@@ -129,11 +138,6 @@ impl Desktop {
 
     pub fn monitors(&self) -> &[MonitorStream] {
         self.input.session().monitors()
-    }
-
-    /// A picture of a monitor, a window or a region. See [`ScreenshotOptions`].
-    pub async fn screenshot(&self, options: ScreenshotOptions) -> Result<Screenshot> {
-        self.capture.screenshot(self.shell(), options).await
     }
 
     /// Converts a pixel of an earlier screenshot to logical desktop pixels.
@@ -299,9 +303,12 @@ impl Desktop {
         let Desktop {
             capture,
             input,
+            ui,
             conn,
             mut isolated,
         } = self;
+        // Its connection to the accessibility bus must be gone before the bus is.
+        drop(ui);
         let recordings = capture.close().await;
         input.close().await;
         let _ = within("close", CALL_TIMEOUT, async {

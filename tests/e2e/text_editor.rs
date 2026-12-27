@@ -56,3 +56,60 @@ fn text_with_serbian_letters_typed_into_text_editor_reads_back_through_the_clipb
 
     server.call("desktop_close", json!({"desktop_id": id})).ok();
 }
+
+#[test]
+fn the_text_of_text_editor_is_found_and_waited_for_through_accessibility() {
+    let mut server = Server::start(Flavor::Stateless);
+    let id = server.open_desktop();
+    let launched = server
+        .call(
+            "app_launch",
+            json!({"desktop_id": id, "app_id": "org.gnome.TextEditor"}),
+        )
+        .ok();
+    let window_id = launched.structured["window"]["id"].as_u64().unwrap();
+
+    let started = std::time::Instant::now();
+    let found = crate::client::eventually(
+        "the text field of the editor",
+        std::time::Duration::from_secs(20),
+        || {
+            let found = server
+                .call(
+                    "ui_find",
+                    json!({"desktop_id": id, "window_id": window_id, "role": "text"}),
+                )
+                .ok();
+            (!found.structured["elements"].as_array()?.is_empty()).then_some(found)
+        },
+    );
+    println!(
+        "ui_find in Text Editor, as a client sees it: {} ms",
+        started.elapsed().as_millis()
+    );
+    assert_eq!(
+        found.structured["elements"][0]["states"]
+            .as_array()
+            .map(|s| s.contains(&json!("editable"))),
+        Some(true),
+        "{}",
+        found.raw
+    );
+
+    // Typed text shows in the field; the Serbian letters survive the way through.
+    server
+        .call("type_text", json!({"desktop_id": id, "text": LINE}))
+        .ok();
+    let waited = server
+        .call(
+            "wait_for",
+            json!({
+                "desktop_id": id,
+                "element_text": {"element": {"window_id": window_id, "role": "text"}, "contains": "ČĆŠĐŽ"},
+                "timeout": 10,
+            }),
+        )
+        .ok();
+    assert_eq!(waited.structured["matched"], true, "{}", waited.raw);
+    server.call("desktop_close", json!({"desktop_id": id})).ok();
+}

@@ -4,11 +4,11 @@
 use std::time::{Duration, Instant};
 
 use gnome_desktop_mcp::capture::Rect;
-use gnome_desktop_mcp::capture::screenshot::ScreenshotOptions;
-use gnome_desktop_mcp::desktop::DesktopOptions;
+use gnome_desktop_mcp::capture::screenshot::{SETTLE_LIMIT, ScreenshotOptions};
+use gnome_desktop_mcp::desktop::{Condition, DesktopOptions};
 use gnome_desktop_mcp::input::Button;
 
-use crate::support::{Fixture, GREEN, RED, decode, open, options, shot_colour};
+use crate::support::{Fixture, GREEN, RED, Stopped, decode, open, options, shot_colour};
 
 fn with(monitors: &[(u32, u32)], scale: f64) -> DesktopOptions {
     DesktopOptions {
@@ -52,6 +52,103 @@ async fn a_screenshot_right_after_a_click_shows_its_result_50_of_50() {
         .count();
     assert_eq!(clicks, 50);
     eprintln!("slowest screenshot after a click: {slowest:?}");
+}
+
+/// An app that is slow to answer a click, for more than the quiet time of a screenshot.
+/// No frame arrives while it is blocked, but the screenshot must not count that as a screen
+/// that stopped changing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screenshot_waits_for_an_app_that_is_slow_to_show_the_result_of_a_click() {
+    let desktop = open(options()).await;
+    let fixture = Fixture::launch_with(&desktop, &[("GDM_FIXTURE_STALL_MS", "400")]).await;
+    let (x, y) = fixture.center("button");
+    let indicator = fixture.rect("indicator");
+
+    for round in 1..=4 {
+        desktop
+            .input()
+            .click(x, y, Button::Left, 1, &[])
+            .await
+            .unwrap();
+        let shot = desktop.screenshot(Default::default()).await.unwrap();
+        let expected = if round % 2 == 1 { GREEN } else { RED };
+        assert_eq!(
+            shot_colour(&shot, indicator),
+            Some(expected),
+            "round {round}, settled: {:?}",
+            shot.settled
+        );
+        assert_eq!(shot.settled, Some(true), "round {round} never settled");
+    }
+}
+
+/// An app that does not run at all cannot show anything. The screenshot says that the
+/// screen did not settle, after no more than the settle limit, and it is not an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screenshot_of_a_desktop_with_a_stopped_app_says_it_did_not_settle() {
+    let desktop = open(options()).await;
+    let fixture = Fixture::launch(&desktop).await;
+
+    let stopped = Stopped::new(fixture.pid);
+    let started = Instant::now();
+    let shot = desktop.screenshot(Default::default()).await.unwrap();
+    let took = started.elapsed();
+    assert_eq!(shot.settled, Some(false));
+    assert!(
+        took <= SETTLE_LIMIT + Duration::from_millis(500),
+        "took {took:?}, the limit is {SETTLE_LIMIT:?}"
+    );
+    // Without settling nothing is checked and nothing waits.
+    let started = Instant::now();
+    let quick = desktop
+        .screenshot(ScreenshotOptions {
+            settle: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(quick.settled, None);
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    // The app runs again, and the screen settles.
+    drop(stopped);
+    let (x, y) = fixture.center("button");
+    desktop
+        .input()
+        .click(x, y, Button::Left, 1, &[])
+        .await
+        .unwrap();
+    let shot = desktop.screenshot(Default::default()).await.unwrap();
+    assert_eq!(shot.settled, Some(true));
+    assert_eq!(shot_colour(&shot, fixture.rect("indicator")), Some(GREEN));
+}
+
+/// The same goes for waiting until the screen is still: an app that does not run is not
+/// a screen that is still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_for_a_still_screen_does_not_match_while_an_app_is_stopped() {
+    let desktop = open(options()).await;
+    let fixture = Fixture::launch(&desktop).await;
+    let still = Condition::Still {
+        monitor: None,
+        quiet: Duration::from_millis(200),
+    };
+
+    let stopped = Stopped::new(fixture.pid);
+    let started = Instant::now();
+    let waited = desktop
+        .wait_for(&still, Duration::from_millis(1500))
+        .await
+        .unwrap();
+    assert!(!waited.matched);
+    assert!(started.elapsed() < Duration::from_millis(2500));
+
+    drop(stopped);
+    let waited = desktop
+        .wait_for(&still, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(waited.matched);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

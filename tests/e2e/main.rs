@@ -7,3 +7,4 @@ mod fixture;
 mod lifecycle;
 mod scenario;
 mod text_editor;
+mod ui;

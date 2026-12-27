@@ -21,6 +21,21 @@ pub struct Fixture {
 impl Fixture {
     /// Starts the fixture with `app_launch` and waits until its window stopped moving.
     pub fn launch(server: &mut Server, desktop_id: &str, log: &Path) -> Self {
+        Self::launch_with(server, desktop_id, log, &[])
+    }
+
+    /// Like [`Self::launch`], with more environment (see `tests/fixture/app.py`).
+    pub fn launch_with(
+        server: &mut Server,
+        desktop_id: &str,
+        log: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        let mut env = serde_json::Map::new();
+        env.insert("GDM_FIXTURE_LOG".into(), json!(log));
+        for (key, value) in extra_env {
+            env.insert((*key).into(), json!(value));
+        }
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/app.py");
         let launched = server
             .call(
@@ -29,7 +44,7 @@ impl Fixture {
                     "desktop_id": desktop_id,
                     // Not `python3` from PATH: version managers put one there without GTK.
                     "command": ["/usr/bin/python3", script],
-                    "env": {"GDM_FIXTURE_LOG": log},
+                    "env": env,
                 }),
             )
             .ok();
@@ -82,6 +97,11 @@ impl Fixture {
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
+    }
+
+    /// Where the window was when the fixture settled: `[x, y, width, height]`.
+    pub fn frame(&self) -> [i64; 4] {
+        self.frame
     }
 
     pub fn events(&self, kind: &str) -> Vec<Value> {

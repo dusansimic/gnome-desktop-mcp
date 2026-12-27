@@ -6,3 +6,4 @@ pub mod input;
 pub mod mcp;
 pub mod mutter;
 pub mod shell;
+pub mod ui;

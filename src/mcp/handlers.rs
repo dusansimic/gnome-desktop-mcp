@@ -78,50 +78,61 @@ pub async fn pointer_position(cx: Cx, args: DesktopArgs) -> Result<Output> {
 }
 
 fn at(&(x, y): &(i32, i32)) -> PointOut {
-    PointOut { x, y }
+    PointOut::at(x, y)
 }
 
 pub async fn pointer_move(cx: Cx, args: PointerMoveArgs) -> Result<Output> {
-    let duration = args.duration()?;
+    let (spot, duration) = (args.spot()?, args.duration()?);
     let d = cx.lease(&args.desktop_id).await?;
-    let (x, y) = d.point(args.x, args.y, args.shot_id)?;
+    let aimed = d.run(d.aim(&spot)).await?;
+    let (x, y) = aimed.at;
     let moved = d.run(d.input().move_pointer(x, y, duration)).await?;
-    Ok(Output::data(&at(&moved)))
+    Ok(Output::data(&at(&moved).on(aimed.element.as_ref())))
 }
 
 pub async fn pointer_click(cx: Cx, args: PointerClickArgs) -> Result<Output> {
-    let count = args.count()?;
+    let (spot, count) = (args.spot()?, args.count()?);
     let d = cx.lease(&args.desktop_id).await?;
-    let (x, y) = d.point(args.x, args.y, args.shot_id)?;
     let button = Button::from(args.button);
     let clicked = d
-        .run(d.input().click(x, y, button, count, &args.modifiers()))
+        .run(d.click_spot(&spot, button, count, &args.modifiers()))
         .await?;
-    Ok(Output::data(&at(&clicked)))
+    Ok(Output::data(&at(&clicked.at).on(clicked.element.as_ref())))
 }
 
 pub async fn pointer_drag(cx: Cx, args: PointerDragArgs) -> Result<Output> {
-    let duration = args.duration()?;
+    let (duration, (from, to)) = (args.duration()?, args.spots()?);
     let d = cx.lease(&args.desktop_id).await?;
-    let from = d.point(args.from.x, args.from.y, args.shot_id)?;
-    let to = d.point(args.to.x, args.to.y, args.shot_id)?;
+    let from = d.run(d.aim(&from)).await?;
+    let to = d.run(d.aim(&to)).await?;
     let dragged = d
         .run(
             d.input()
-                .drag(from, to, Button::from(args.button), duration),
+                .drag(from.at, to.at, Button::from(args.button), duration),
         )
         .await?;
-    Ok(Output::data(&at(&dragged)))
+    Ok(Output::data(&at(&dragged).on(to.element.as_ref())))
 }
 
 pub async fn pointer_scroll(cx: Cx, args: PointerScrollArgs) -> Result<Output> {
-    let (target, amount) = (args.at()?, args.amount()?);
+    let (target, amount) = (args.spot()?, args.amount()?);
     let d = cx.lease(&args.desktop_id).await?;
-    let target = target
-        .map(|(x, y)| d.point(x, y, args.shot_id))
-        .transpose()?;
-    let scrolled = d.run(d.input().scroll(target, amount)).await?;
-    Ok(Output::data(&at(&scrolled)))
+    let aimed = match &target {
+        Some(spot) => Some(d.run(d.aim(spot)).await?),
+        None => None,
+    };
+    let scrolled = d
+        .run(d.input().scroll(aimed.as_ref().map(|a| a.at), amount))
+        .await?;
+    let element = aimed.as_ref().and_then(|a| a.element.as_ref());
+    Ok(Output::data(&at(&scrolled).on(element)))
+}
+
+pub async fn ui_find(cx: Cx, args: UiFindArgs) -> Result<Output> {
+    args.check()?;
+    let d = cx.lease(&args.desktop_id).await?;
+    let found = d.run(d.ui_find(&args.query(), &args.options())).await?;
+    Ok(Output::data(&FindOut::from(&found)))
 }
 
 pub async fn type_text(cx: Cx, args: TypeTextArgs) -> Result<Output> {
@@ -221,5 +232,6 @@ pub async fn wait_for(cx: Cx, args: WaitForArgs) -> Result<Output> {
         matched: waited.matched,
         elapsed: secs(waited.elapsed),
         window: waited.window.as_ref().map(WindowOut::from),
+        element: waited.element.as_ref().map(ElementOut::from),
     }))
 }
