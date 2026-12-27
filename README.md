@@ -31,6 +31,31 @@ Live mode on a real desktop has not been checked by a person yet. [docs/manual-c
 
 Recordings go to `~/Videos/gnome-desktop-mcp/` (the Videos folder of the user who runs the program) unless a path is given. The file is never overwritten. A recipe run writes to a new folder in the same place.
 
+## Install a release
+
+Each release has a binary for Linux on x86_64. The packages in [Requirements](#requirements) are still necessary.
+
+1. Pick a tag on the [releases page](https://github.com/dusansimic/gnome-desktop-mcp/releases). Releases with `alpha`, `beta` or `rc` in the tag are pre-releases.
+2. Download, check and install the binary. Set `tag` to the tag you picked:
+
+   ```
+   tag=v0.1.0-alpha.1
+   name=gnome-desktop-mcp_${tag}_linux_amd64
+   url=https://github.com/dusansimic/gnome-desktop-mcp/releases/download/$tag
+   curl -fLO "$url/$name.tar.gz" -fLO "$url/checksums.txt"
+   sha256sum -c --ignore-missing checksums.txt
+   tar -xzf "$name.tar.gz"
+   install -Dm755 "$name/gnome-desktop-mcp" ~/.local/bin/gnome-desktop-mcp
+   ```
+
+3. Optional: prove that the file came from the release workflow of this repository. This needs the `gh` tool.
+
+   ```
+   gh attestation verify "$name.tar.gz" -R dusansimic/gnome-desktop-mcp
+   ```
+
+Make sure `~/.local/bin` is on your `PATH`. Then check the machine with `gnome-desktop-mcp doctor`. The maintainer steps for a new release are in [docs/releasing.md](docs/releasing.md).
+
 ## Install from source
 
 ```
@@ -235,6 +260,7 @@ just test-integration  # starts a real headless GNOME Shell
 just test-e2e          # runs the built binary over stdio, with real desktops
 just test-timing       # how exact is the clock of recipes (100 presses, 100 ms apart); needs a quiet machine
 just ci                # everything, inside a Fedora 44 container (podman or docker)
+just release-check TAG # check a release tag and show its notes (see docs/releasing.md)
 ```
 
 The desktop tests start their own private desktop and never touch your session bus. Tests of live mode start a headless Shell of their own and attach to that. A guard in the test support (`tests/common/live_guard.rs`) refuses to run when the target bus or runtime folder is the one the test process inherited, or lies directly in `/run/user/<uid>`. Do not run live mode against your real session in a test. The list of tools and their schemas is kept in `src/mcp/tools.snapshot.json`; after a change on purpose, run `UPDATE_SNAPSHOT=1 cargo test --lib mcp::tools` and review the diff. They fail, and do not skip, when GNOME is missing. Inside a container, run them through `ci/with-services.sh`.
