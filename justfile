@@ -32,3 +32,8 @@ test: test-unit test-integration test-e2e
 # Runs lint and every test suite in a Fedora container, like GitHub Actions.
 ci:
     ci/run-local.sh
+
+# Checks a release tag against Cargo.toml and shows its release notes: just release-check v0.1.0-rc.1
+release-check tag:
+    ci/release-version.sh {{tag}}
+    ci/release-notes.sh {{tag}}

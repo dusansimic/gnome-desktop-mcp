@@ -1,0 +1,92 @@
+# Push a tag vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N to release it. A run by hand on a branch
+# does everything except the last job. See docs/releasing.md.
+name: Release
+on:
+  push: { tags: ["v[0-9]*"] }
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false } # the notes need all tags
+      - id: version
+        run: ci/release-version.sh ${TAG:+"$TAG"} | tee -a "$GITHUB_OUTPUT"
+        shell: bash # with pipefail
+        env: { TAG: "${{ github.ref_type == 'tag' && github.ref_name || '' }}" }
+      - run: ci/release-notes.sh "$REF" | tee notes.md >>"$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail
+        env: { REF: "${{ github.ref_type == 'tag' && github.ref_name || 'HEAD' }}" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: release-notes, path: notes.md, if-no-files-found: error }
+
+  # A tag can point at any commit, so all tests run again.
+  test:
+    needs: meta
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: meta
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-26.04 }
+    runs-on: ${{ matrix.runner }}
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      ASSET: gnome-desktop-mcp_${{ needs.meta.outputs.tag }}_linux_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ci/setup.sh build
+      # No rust-cache here: a release must not contain anything from a shared cache.
+      - run: cargo build --release --locked
+      - run: test "$(target/release/gnome-desktop-mcp --version)" = "gnome-desktop-mcp $VERSION"
+      - run: |
+          mkdir -p "dist/$ASSET"
+          cp target/release/gnome-desktop-mcp README.md LICENSE "dist/$ASSET/"
+          tar -C dist --owner=0 --group=0 -czf "dist/$ASSET.tar.gz" "$ASSET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  # The only job that can write. It runs no code from the repository.
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [meta, test, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions: { contents: write, id-token: write, attestations: write }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: release-*, path: dist, merge-multiple: true }
+      - run: sha256sum -- *.tar.gz | tee checksums.txt
+        working-directory: dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with: { subject-path: dist/*.tar.gz }
+      # gh uploads to a draft and publishes last. It fails if the release exists.
+      - run: |
+          flags=(--verify-tag --title "$TAG" --notes-file notes.md)
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$TAG" "${flags[@]}" *.tar.gz checksums.txt
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
