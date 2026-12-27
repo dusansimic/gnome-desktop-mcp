@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use super::error::clean_serde_message;
 use super::handlers::{self, Cx};
+use super::recipes;
 use super::results::Output;
 use super::schema;
 use crate::error::{Error, Result};
@@ -219,6 +220,30 @@ pub fn all() -> Vec<ToolDef> {
             H::read_only(true),
             handlers::wait_for,
         ),
+        tool(
+            "recipe_validate",
+            "Check a recipe (YAML file by path, or text) and return all problems, or its planned schedule. Runs nothing.",
+            H::read_only(false),
+            recipes::recipe_validate,
+        ),
+        tool(
+            "recipe_run",
+            "Start a recipe: timed steps on a desktop. It opens its own desktop unless desktop_id is given. Returns run_id at once; follow it with recipe_status. A recipe can start any program as your user: run only recipes you trust. While it runs, manual input tools on its desktop fail with desktop_busy.",
+            H::changes(true, false, true),
+            recipes::recipe_run,
+        ),
+        tool(
+            "recipe_status",
+            "Get the steps done so far, files and result of a recipe run. wait (up to 25 s) waits for the end. A failed run returns a screenshot of the failure.",
+            H::read_only(true),
+            recipes::recipe_status,
+        ),
+        tool(
+            "recipe_cancel",
+            "Stop a recipe run. Returns when it has ended, with no key or button held.",
+            H::changes(false, true, false),
+            recipes::recipe_cancel,
+        ),
     ]
 }
 
@@ -251,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn the_names_are_the_expected_seventeen_and_unique() {
+    fn the_names_are_the_expected_twenty_one_and_unique() {
         let names: Vec<_> = all().iter().map(|t| t.name).collect();
         assert_eq!(
             names,
@@ -272,7 +297,11 @@ mod tests {
                 "record_start",
                 "record_stop",
                 "ui_find",
-                "wait_for"
+                "wait_for",
+                "recipe_validate",
+                "recipe_run",
+                "recipe_status",
+                "recipe_cancel"
             ]
         );
     }
@@ -291,12 +320,29 @@ mod tests {
     }
 
     #[test]
-    fn only_desktop_open_has_no_desktop_id() {
+    fn only_the_tools_without_a_desktop_have_no_desktop_id() {
+        // A recipe opens its own desktop, so recipe_run takes a desktop_id but may go without.
+        let none = [
+            "desktop_open",
+            "recipe_validate",
+            "recipe_status",
+            "recipe_cancel",
+        ];
         for tool in all() {
-            let has = tool.schema["properties"]
-                .as_object()
-                .is_some_and(|p| p.contains_key("desktop_id"));
-            assert_eq!(has, tool.name != "desktop_open", "{}", tool.name);
+            let props = tool.schema["properties"].as_object().unwrap();
+            let has = props.contains_key("desktop_id");
+            assert_eq!(has, !none.contains(&tool.name), "{}", tool.name);
+            let required = tool
+                .schema
+                .get("required")
+                .and_then(Value::as_array)
+                .is_some_and(|r| r.contains(&"desktop_id".into()));
+            assert_eq!(
+                required,
+                has && tool.name != "recipe_run",
+                "{} requires desktop_id",
+                tool.name
+            );
         }
     }
 
@@ -314,7 +360,9 @@ mod tests {
                 "pointer_position",
                 "screenshot",
                 "ui_find",
-                "wait_for"
+                "wait_for",
+                "recipe_validate",
+                "recipe_status"
             ]
         );
     }

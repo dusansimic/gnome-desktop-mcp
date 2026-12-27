@@ -5,6 +5,7 @@ mod client;
 mod doctor;
 mod fixture;
 mod lifecycle;
+mod recipe;
 mod scenario;
 mod text_editor;
 mod ui;

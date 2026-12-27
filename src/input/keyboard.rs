@@ -21,7 +21,7 @@ pub enum Modifier {
 }
 
 impl Modifier {
-    fn parse(name: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Option<Self> {
         Some(match name.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => Self::Ctrl,
             "shift" => Self::Shift,

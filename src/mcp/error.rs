@@ -71,6 +71,21 @@ pub fn hint(code: &str) -> &'static str {
         }
         "unknown_shot" => "Take a new screenshot; only the 32 newest are remembered.",
         "window_not_found" => "Call desktop_status to list the windows.",
+        "desktop_busy" => {
+            "A recipe runs on this desktop. Call recipe_status to watch it, or recipe_cancel to stop it. Reading tools such as screenshot and ui_find still work."
+        }
+        "invalid_recipe" => {
+            "Fix the problems in the message, one per line with the step and the line number, and try again. recipe_validate lists them without running anything."
+        }
+        "unknown_run" => {
+            "Run ids are lost when the server restarts, and only the 16 newest finished runs are kept. The files of a run stay in its output folder."
+        }
+        "assertion_failed" => {
+            "Read the failure screenshot in recipe_status, or the one in the output folder, to see what the screen showed."
+        }
+        "step_late" => {
+            "Give the step more time (a later at, a longer after or every), or use on_late: run."
+        }
         "recording_active" => {
             "Call record_stop for the running recording of this monitor, or record another monitor."
         }

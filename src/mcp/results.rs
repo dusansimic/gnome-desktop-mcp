@@ -334,6 +334,9 @@ pub struct StatusOut {
     pub windows: Vec<WindowOut>,
     pub pointer: PointOut,
     pub recordings: Vec<RecordingOut>,
+    /// The recipe that runs on this desktop, if one does. Manual input is refused then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe_run: Option<String>,
 }
 
 impl From<&Status> for StatusOut {
@@ -343,6 +346,7 @@ impl From<&Status> for StatusOut {
             windows: s.windows.iter().map(WindowOut::from).collect(),
             pointer: PointOut::at(s.pointer.0, s.pointer.1),
             recordings: s.recordings.iter().map(RecordingOut::from).collect(),
+            recipe_run: None,
         }
     }
 }
@@ -352,6 +356,16 @@ pub struct CloseOut {
     pub closed: bool,
     /// Recording files that were not collected with record_stop. They stay on disk.
     pub recordings: Vec<RecordingOut>,
+    /// A recipe was running on the desktop. It was cancelled first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<CancelledRecipeOut>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CancelledRecipeOut {
+    pub run_id: String,
+    pub status: &'static str,
+    pub output_dir: String,
 }
 
 #[derive(Debug, Serialize)]

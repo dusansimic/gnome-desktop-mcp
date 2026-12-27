@@ -500,23 +500,27 @@ impl PointerScrollArgs {
     }
 
     pub fn amount(&self) -> Result<Scroll> {
-        let (dx, dy) = (self.dx, self.dy);
-        if !dx.is_finite() || !dy.is_finite() || dx.abs() > MAX_SCROLL || dy.abs() > MAX_SCROLL {
-            return bad(format!(
-                "dx and dy must be between -{MAX_SCROLL} and {MAX_SCROLL}"
-            ));
-        }
-        if dx == 0.0 && dy == 0.0 {
-            return bad("dx and dy are both 0, so there is nothing to scroll");
-        }
-        match self.unit {
-            ScrollUnit::Pixels => Ok(Scroll::Pixels { dx, dy }),
-            ScrollUnit::Steps if dx.fract() == 0.0 && dy.fract() == 0.0 => Ok(Scroll::Steps {
-                dx: dx as i32,
-                dy: dy as i32,
-            }),
-            ScrollUnit::Steps => bad("steps are whole wheel clicks; use unit pixels for fractions"),
-        }
+        scroll_amount(self.dx, self.dy, self.unit)
+    }
+}
+
+/// Checks a scroll amount and turns it into what the input code takes. Recipes use it too.
+pub fn scroll_amount(dx: f64, dy: f64, unit: ScrollUnit) -> Result<Scroll> {
+    if !dx.is_finite() || !dy.is_finite() || dx.abs() > MAX_SCROLL || dy.abs() > MAX_SCROLL {
+        return bad(format!(
+            "dx and dy must be between -{MAX_SCROLL} and {MAX_SCROLL}"
+        ));
+    }
+    if dx == 0.0 && dy == 0.0 {
+        return bad("dx and dy are both 0, so there is nothing to scroll");
+    }
+    match unit {
+        ScrollUnit::Pixels => Ok(Scroll::Pixels { dx, dy }),
+        ScrollUnit::Steps if dx.fract() == 0.0 && dy.fract() == 0.0 => Ok(Scroll::Steps {
+            dx: dx as i32,
+            dy: dy as i32,
+        }),
+        ScrollUnit::Steps => bad("steps are whole wheel clicks; use unit pixels for fractions"),
     }
 }
 

@@ -10,7 +10,7 @@ use tempfile::tempdir;
 use crate::client::{Flavor, Server};
 use crate::fixture::Fixture;
 
-const TOOLS: [&str; 17] = [
+const TOOLS: [&str; 21] = [
     "desktop_open",
     "desktop_status",
     "desktop_close",
@@ -28,6 +28,10 @@ const TOOLS: [&str; 17] = [
     "record_stop",
     "ui_find",
     "wait_for",
+    "recipe_validate",
+    "recipe_run",
+    "recipe_status",
+    "recipe_cancel",
 ];
 
 fn png_size(image: &Value) -> (u32, u32) {

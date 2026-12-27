@@ -5,10 +5,11 @@
 //! lookup is repeated once.
 
 use std::future::Future;
+use std::time::Duration;
 
 use super::Desktop;
 use crate::error::{Error, Result};
-use crate::input::{Button, Modifier};
+use crate::input::{Button, Modifier, Scroll};
 use crate::mutter::Monitor;
 use crate::ui::geometry::{self, same_places};
 use crate::ui::{Element, FindOptions, Found, Limits, Query, Target};
@@ -32,7 +33,8 @@ pub struct Aimed {
     pub element: Option<Element>,
 }
 
-/// An element that was clicked, and where.
+/// Where the pointer ended up after a click, move, drag or scroll, and the element it was
+/// aimed at, if any.
 #[derive(Debug, Clone)]
 pub struct Clicked {
     pub at: (i32, i32),
@@ -130,6 +132,51 @@ impl Desktop {
         Ok(Clicked {
             at,
             element: aimed.element,
+        })
+    }
+
+    /// Moves the pointer to a [`Spot`], jumping or over `duration`.
+    pub async fn move_spot(&self, spot: &Spot, duration: Option<Duration>) -> Result<Clicked> {
+        let aimed = self.aim(spot).await?;
+        let (x, y) = aimed.at;
+        let at = self.input().move_pointer(x, y, duration).await?;
+        Ok(Clicked {
+            at,
+            element: aimed.element,
+        })
+    }
+
+    /// Presses a button at `from`, moves to `to` over `duration` and releases it. The
+    /// element in the result is the one at `to`.
+    pub async fn drag_spots(
+        &self,
+        from: &Spot,
+        to: &Spot,
+        button: Button,
+        duration: Duration,
+    ) -> Result<Clicked> {
+        let from = self.aim(from).await?;
+        let to = self.aim(to).await?;
+        let at = self.input().drag(from.at, to.at, button, duration).await?;
+        Ok(Clicked {
+            at,
+            element: to.element,
+        })
+    }
+
+    /// Turns the wheel, after moving the pointer to `spot` if there is one.
+    pub async fn scroll_spot(&self, spot: Option<&Spot>, amount: Scroll) -> Result<Clicked> {
+        let aimed = match spot {
+            Some(spot) => Some(self.aim(spot).await?),
+            None => None,
+        };
+        let at = self
+            .input()
+            .scroll(aimed.as_ref().map(|a| a.at), amount)
+            .await?;
+        Ok(Clicked {
+            at,
+            element: aimed.and_then(|a| a.element),
         })
     }
 }

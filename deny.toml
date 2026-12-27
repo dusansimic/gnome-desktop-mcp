@@ -7,6 +7,8 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
+    # encoding_rs, which serde-saphyr (the YAML reader) uses: (Apache-2.0 OR MIT) AND BSD-3-Clause.
+    "BSD-3-Clause",
     "Unicode-3.0",
     "Zlib",
 ]

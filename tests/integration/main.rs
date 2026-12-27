@@ -6,6 +6,7 @@ mod clipboard;
 mod keyboard;
 mod monitors;
 mod pointer;
+mod recipe;
 mod recording;
 mod server_support;
 mod session;

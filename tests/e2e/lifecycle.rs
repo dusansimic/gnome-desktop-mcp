@@ -52,7 +52,7 @@ fn busy_server(private: &Private, dir: &std::path::Path) -> (Server, Vec<std::pa
     (server, vec![running, short])
 }
 
-fn assert_finished(file: &std::path::Path) {
+pub fn assert_finished(file: &std::path::Path) {
     let probe = Command::new("ffprobe")
         .args([
             "-v",

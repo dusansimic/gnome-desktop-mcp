@@ -18,7 +18,7 @@ use zbus::Connection;
 
 use crate::capture::Capture;
 use crate::capture::record::{RecordOptions, Recording, RecordingInfo, RecordingStarted};
-pub use config::DesktopOptions;
+pub use config::{DesktopOptions, check_env};
 pub use elements::{Aimed, Clicked, Spot};
 use isolated::Isolated;
 pub(crate) use isolated::{random_id, random_token};

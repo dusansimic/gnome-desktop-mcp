@@ -12,7 +12,7 @@
 //!
 //! A reply does not prove that the app painted: GTK paints at a lower priority than it
 //! answers on D-Bus. The quiet time that follows covers that, and it grows with how slow
-//! the round trips were (see [`quiet_for`]).
+//! the second round trip was (see [`quiet_for`]).
 
 use std::time::{Duration, Instant};
 
@@ -61,7 +61,7 @@ impl Desktop {
         let end = call + limit.saturating_sub(reserve);
         let left = || end.saturating_duration_since(Instant::now());
 
-        let RoundTrips::Answered(mut trips) = self.ui.round_trips(pids, left()).await else {
+        let RoundTrips::Answered(_) = self.ui.round_trips(pids, left()).await else {
             return Ok(CatchUp::Behind);
         };
         // The Shell paints, and sends the apps the frame callback for what they committed.
@@ -71,10 +71,11 @@ impl Desktop {
             }
             Err(_) => return Ok(CatchUp::Behind),
         }
-        let RoundTrips::Answered(second) = self.ui.round_trips(pids, left()).await else {
+        let RoundTrips::Answered(trips) = self.ui.round_trips(pids, left()).await else {
             return Ok(CatchUp::Behind);
         };
-        trips.extend(second);
+        // Only the second round trip tells how fast the apps are now. The first one also
+        // holds what they were busy with, and that is over.
         Ok(CatchUp::Done {
             quiet: quiet_for(&trips),
         })

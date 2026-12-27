@@ -67,6 +67,20 @@ pub enum Error {
     ElementNotClickable(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("no window matches {0}")]
+    NoWindowMatches(String),
+    /// A recipe is running on the desktop, so manual input would mix with its steps.
+    #[error("recipe run {0} is running on this desktop")]
+    DesktopBusy(String),
+    #[error("the recipe is not valid: {0}")]
+    InvalidRecipe(String),
+    #[error("there is no recipe run {0:?}")]
+    UnknownRun(String),
+    #[error("{0}")]
+    AssertionFailed(String),
+    /// A step with `on_late: fail` started too long after its planned time.
+    #[error("the step started {late_ms} ms after its planned time")]
+    StepLate { late_ms: u64 },
     #[error("timed out after {seconds:.1}s: {what}")]
     Timeout { what: String, seconds: f64 },
     #[error("D-Bus: {0}")]
@@ -127,6 +141,12 @@ impl Error {
             Self::ElementGone(_) => "element_gone",
             Self::ElementNotClickable(_) => "element_not_clickable",
             Self::InvalidArgument(_) => "invalid_argument",
+            Self::NoWindowMatches(_) => "window_not_found",
+            Self::DesktopBusy(_) => "desktop_busy",
+            Self::InvalidRecipe(_) => "invalid_recipe",
+            Self::UnknownRun(_) => "unknown_run",
+            Self::AssertionFailed(_) => "assertion_failed",
+            Self::StepLate { .. } => "step_late",
             Self::Timeout { .. } => "timeout",
             Self::Dbus(_) | Self::DbusFdo(_) => "dbus_error",
             Self::Io(_) => "io_error",
@@ -187,6 +207,12 @@ pub(crate) fn examples() -> Vec<(Error, &'static str)> {
             "element_not_clickable",
         ),
         (Error::InvalidArgument("x".into()), "invalid_argument"),
+        (Error::NoWindowMatches("x".into()), "window_not_found"),
+        (Error::DesktopBusy("r-1".into()), "desktop_busy"),
+        (Error::InvalidRecipe("x".into()), "invalid_recipe"),
+        (Error::UnknownRun("x".into()), "unknown_run"),
+        (Error::AssertionFailed("x".into()), "assertion_failed"),
+        (Error::StepLate { late_ms: 5 }, "step_late"),
         (Error::Io(io::Error::other("x")), "io_error"),
         (Error::Dbus(zbus::Error::Failure("x".into())), "dbus_error"),
         (

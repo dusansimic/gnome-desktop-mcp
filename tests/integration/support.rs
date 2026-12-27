@@ -83,6 +83,15 @@ pub async fn open(options: DesktopOptions) -> TestDesktop {
     open_with(options, Arc::new(slots)).await
 }
 
+/// Slots for desktops that the code under test opens itself (a recipe run, for example).
+pub async fn reserve(count: u32) -> Slot {
+    let slots = SLOTS
+        .acquire_many(count)
+        .await
+        .expect("the semaphore is never closed");
+    Slot(Arc::new(slots))
+}
+
 /// Two desktops for one test. They are taken together: two tests that each wait for a
 /// second slot while holding the first could block each other forever.
 pub async fn open_pair(options: DesktopOptions) -> (TestDesktop, TestDesktop) {

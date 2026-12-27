@@ -20,6 +20,10 @@ test-unit:
 test-integration:
     cargo test --test integration -- --test-threads={{threads}}
 
+# How exact is the clock of recipes? Needs a quiet machine, so it is not part of `test`.
+test-timing:
+    cargo test --test integration timing_ -- --ignored --nocapture --test-threads=1
+
 test-e2e:
     cargo test --test e2e -- --test-threads={{threads}}
 

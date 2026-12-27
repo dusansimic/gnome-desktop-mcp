@@ -7,11 +7,12 @@
 pub mod args;
 pub mod error;
 mod handlers;
+mod recipes;
 pub mod results;
 pub mod schema;
 mod serve;
 pub mod server;
 pub mod tools;
 
-pub use serve::run;
+pub use serve::{init_logging, run};
 pub use server::Server;

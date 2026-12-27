@@ -17,7 +17,7 @@ use crate::desktop::Registry;
 
 /// Logs go to stderr: stdout carries only MCP messages. `RUST_LOG` sets the filter, for
 /// example `RUST_LOG=gnome_desktop_mcp=debug`. The default is quiet.
-fn init_logging() {
+pub fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -66,7 +66,11 @@ async fn serve() -> std::io::Result<()> {
     // Before anything starts: a signal during a slow desktop_open must still clean up.
     let mut signals = Signals::new()?;
     let registry = Arc::new(Registry::new());
-    let outcome = connect(Server::new(registry.clone()), &mut signals).await;
+    let server = Server::new(registry.clone());
+    let runs = server.runs().clone();
+    let outcome = connect(server, &mut signals).await;
+    // Recipes first: they release input and finish their files before the desktops go.
+    runs.cancel_all().await;
     let closed = registry.close_all().await;
     tracing::info!(desktops = closed.len(), "desktops closed");
     outcome

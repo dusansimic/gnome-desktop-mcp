@@ -5,5 +5,6 @@ pub mod error;
 pub mod input;
 pub mod mcp;
 pub mod mutter;
+pub mod recipe;
 pub mod shell;
 pub mod ui;

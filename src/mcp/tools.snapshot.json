@@ -956,5 +956,126 @@
       "type": "object"
     },
     "name": "wait_for"
+  },
+  {
+    "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Check a recipe (YAML file by path, or text) and return all problems, or its planned schedule. Runs nothing.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Path of a recipe file. Give this or `recipe`.",
+          "type": "string"
+        },
+        "recipe": {
+          "description": "The text of a recipe. Give this or `path`.",
+          "type": "string"
+        },
+        "vars": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Values for the variables of the recipe. They replace the values in the file.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "name": "recipe_validate"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Start a recipe: timed steps on a desktop. It opens its own desktop unless desktop_id is given. Returns run_id at once; follow it with recipe_status. A recipe can start any program as your user: run only recipes you trust. While it runs, manual input tools on its desktop fail with desktop_busy.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "desktop_id": {
+          "description": "Run on this open desktop. Default: open a new one, and close it when the run ends.",
+          "type": "string"
+        },
+        "output_dir": {
+          "description": "Absolute path of a folder for the files of the run. It must not hold a former run.\nDefault: a new folder in the Videos directory.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path of a recipe file. Give this or `recipe`.",
+          "type": "string"
+        },
+        "recipe": {
+          "description": "The text of a recipe. Give this or `path`.",
+          "type": "string"
+        },
+        "vars": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Values for the variables of the recipe. They replace the values in the file.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "name": "recipe_run"
+  },
+  {
+    "annotations": {
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "Get the steps done so far, files and result of a recipe run. wait (up to 25 s) waits for the end. A failed run returns a screenshot of the failure.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "description": "Id from recipe_run.",
+          "type": "string"
+        },
+        "wait": {
+          "default": 0.0,
+          "description": "Seconds to wait for the run to end, 0 to 25. Default 0.",
+          "maximum": 25,
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "name": "recipe_status"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Stop a recipe run. Returns when it has ended, with no key or button held.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "description": "Id from recipe_run.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "name": "recipe_cancel"
   }
 ]

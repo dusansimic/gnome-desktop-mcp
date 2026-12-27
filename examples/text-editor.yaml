@@ -1,0 +1,29 @@
+# Opens GNOME Text Editor on a private desktop, types a line, checks that the line
+# shows in the text field, takes a screenshot and records the whole run.
+#
+# Check it:   gnome-desktop-mcp validate examples/text-editor.yaml
+# Run it:     gnome-desktop-mcp run examples/text-editor.yaml --out /tmp/editor-run
+# Change text: gnome-desktop-mcp run examples/text-editor.yaml --var message=Hello
+#
+# A recipe can start any program as your user. Run only recipes you trust.
+version: 1
+name: text-editor
+desktop:
+  mode: isolated
+  size: 1280x800
+vars:
+  message: "Zdravo, svete"
+every: 500ms
+record: true
+steps:
+  - launch: { app_id: org.gnome.TextEditor }
+  - wait_for: { window: { app_id: org.gnome.TextEditor }, timeout: 15s }
+  # The editor has an empty document and the focus.
+  - type: "${message}"
+  - assert:
+      element: { role: text, contains: "${message}" }
+      timeout: 10s
+  - wait_for: { still: 300ms, timeout: 10s }
+  - screenshot: { name: editor-with-text }
+  - press: ctrl+a
+    after: 1s

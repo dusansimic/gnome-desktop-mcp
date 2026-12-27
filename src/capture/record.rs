@@ -775,7 +775,7 @@ fn reserve_file(path: Option<&Path>, id: &str) -> Result<PathBuf> {
 }
 
 /// `<Videos>/gnome-desktop-mcp`, for the user who runs this process.
-fn default_dir() -> Result<PathBuf> {
+pub(crate) fn default_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| Error::InvalidArgument("HOME is not set; give a path".into()))?;
@@ -810,8 +810,8 @@ fn default_path(dir: &Path, now: SystemTime, id: &str) -> PathBuf {
     dir.join(format!("{}-{id}.webm", utc_timestamp(secs)))
 }
 
-/// `YYYYMMDD-HHMMSS` in UTC.
-fn utc_timestamp(unix_secs: u64) -> String {
+/// Year, month, day, hour, minute and second in UTC.
+fn civil(unix_secs: u64) -> (i64, i64, i64, u64, u64, u64) {
     let days = (unix_secs / 86_400) as i64;
     let rest = unix_secs % 86_400;
     // Days since 1970-01-01 to a calendar date (Howard Hinnant's civil_from_days).
@@ -825,12 +825,19 @@ fn utc_timestamp(unix_secs: u64) -> String {
     let day = day_of_year - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
+    (year, month, day, rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC.
+pub(crate) fn utc_timestamp(unix_secs: u64) -> String {
+    let (year, month, day, h, m, s) = civil(unix_secs);
+    format!("{year:04}{month:02}{day:02}-{h:02}{m:02}{s:02}")
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` (RFC 3339) in UTC.
+pub(crate) fn utc_iso(unix_secs: u64) -> String {
+    let (year, month, day, h, m, s) = civil(unix_secs);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 #[cfg(test)]

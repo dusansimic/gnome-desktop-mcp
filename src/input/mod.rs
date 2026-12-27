@@ -50,7 +50,7 @@ pub enum TypeMethod {
     Paste,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TypeOptions {
     pub method: TypeMethod,
     /// Paste with ctrl+shift+v, which terminals use.
