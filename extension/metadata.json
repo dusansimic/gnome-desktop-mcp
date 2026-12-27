@@ -1,0 +1,7 @@
+{
+  "uuid": "gnome-desktop-mcp@dusansimic.dev",
+  "name": "GNOME Desktop MCP helper",
+  "description": "Reports the pointer position, windows and keyboard layout to the gnome-desktop-mcp server over D-Bus. Not affiliated with The GNOME Project or the GNOME Foundation.",
+  "shell-version": ["50"],
+  "version": 1
+}

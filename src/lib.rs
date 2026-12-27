@@ -1,1 +1,6 @@
+pub mod desktop;
 pub mod doctor;
+pub mod error;
+pub mod input;
+pub mod mutter;
+pub mod shell;

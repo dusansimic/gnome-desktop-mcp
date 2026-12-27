@@ -8,3 +8,5 @@ These cannot run headless, so check them by hand before a release.
 - **Second monitor.** Check clicks, screenshots and coordinates on a second physical monitor.
 - **Extension install.** Install the helper extension, log out and in again (Wayland needs this), and check that live mode finds it. `doctor` should report it as installed.
 - **Flatpak apps.** Check whether a Flatpak app starts on the private bus of an isolated desktop, and write down the result.
+- **Fractional scale.** Automated tests cover scale 1.5 only on a 1200x720 monitor, where the logical size is a whole number. Other modes are rounded by Mutter to a nearby scale; check clicks on a physical monitor at 125% and 150%.
+- **Clipboard after a paste.** After a paste with an empty clipboard, GTK 4 applications take the clipboard over, so the pasted text may stay there. Check what other toolkits (Qt, Electron) do.

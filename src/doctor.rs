@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-pub const EXTENSION_UUID: &str = "gnome-desktop-mcp@dusansimic.dev";
+use crate::shell::EXTENSION_UUID;
+
 const SUPPORTED_SHELL_MAJOR: u32 = 50;
 const GST_ELEMENTS: [&str; 5] = [
     "pipewiresrc",

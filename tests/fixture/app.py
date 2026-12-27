@@ -14,7 +14,8 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gtk
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, GLib, Graphene, Gtk
 
 APP_ID = "dev.dusansimic.GnomeDesktopMcpFixture"
 
@@ -70,8 +71,49 @@ class Window(Gtk.ApplicationWindow):
         box.append(frame)
 
         self._add_key_logging(self)
+        self._add_press_logging(self)
+        clipboard = self.get_display().get_clipboard()
+        clipboard.connect(
+            "changed",
+            lambda c: self.log.write("clipboard", local=c.is_local()),
+        )
         self._build_drag_area(box)
         self._build_scroll_area(box)
+        self._widgets = {
+            "button": self.button,
+            "entry": self.entry,
+            "textview": self.textview,
+            "drag-source": self.drag_source,
+            "drop-target": self.drop_label,
+            "scroll-area": self.scrolled,
+        }
+        self._last_bounds = None
+        self.add_tick_callback(self._report_when_laid_out)
+
+    def _report_when_laid_out(self, _widget, _clock):
+        """Logs where every widget is, relative to the window, whenever that changes.
+
+        compute_bounds is not used: for a button it returned a box 34x10 px larger than the
+        widget, so the centre it gives is not where a click lands on the widget.
+        """
+        if self.button.get_width() == 0:
+            return GLib.SOURCE_CONTINUE
+        bounds = {}
+        for name, widget in self._widgets.items():
+            ok, origin = widget.compute_point(self, Graphene.Point().init(0, 0))
+            if ok:
+                bounds[name] = [
+                    origin.x,
+                    origin.y,
+                    widget.get_width(),
+                    widget.get_height(),
+                ]
+        if bounds != self._last_bounds:
+            self._last_bounds = bounds
+            self.log.write(
+                "layout", bounds=bounds, size=[self.get_width(), self.get_height()]
+            )
+        return GLib.SOURCE_CONTINUE
 
     def on_button_clicked(self, _button):
         self.clicks += 1
@@ -81,12 +123,30 @@ class Window(Gtk.ApplicationWindow):
         text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
         self.log.write("text", widget="textview", text=text)
 
+    def _add_press_logging(self, window):
+        """Logs every press with window coordinates, to see where a click really landed."""
+        gesture = Gtk.GestureClick(button=0)
+        gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        gesture.connect(
+            "pressed",
+            lambda g, n, x, y: self.log.write("press", x=x, y=y, count=n),
+        )
+        window.add_controller(gesture)
+
     def _add_click_logging(self, widget, name):
         gesture = Gtk.GestureClick(button=0)  # 0 = any button
+        # Widgets such as buttons claim the sequence; capture still sees every release.
+        gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         gesture.connect(
             "pressed",
             lambda g, n, x, y: self.log.write(
                 "click", widget=name, button=g.get_current_button(), count=n, x=x, y=y
+            ),
+        )
+        gesture.connect(
+            "released",
+            lambda g, n, x, y: self.log.write(
+                "release", widget=name, button=g.get_current_button(), x=x, y=y
             ),
         )
         widget.add_controller(gesture)
@@ -113,7 +173,7 @@ class Window(Gtk.ApplicationWindow):
         row = Gtk.Box(spacing=8, homogeneous=True)
         row.set_size_request(-1, 70)
 
-        source = Gtk.Label(label="drag source")
+        source = self.drag_source = Gtk.Label(label="drag source")
         source.set_name("drag-source")
         source.add_css_class("card")
         drag = Gtk.DragSource(actions=Gdk.DragAction.COPY)
@@ -154,7 +214,9 @@ class Window(Gtk.ApplicationWindow):
         listbox.set_name("scroll-list")
         for i in range(100):
             listbox.append(Gtk.Label(label=f"row {i}", xalign=0))
-        scrolled = Gtk.ScrolledWindow(vexpand=True, min_content_height=100)
+        scrolled = self.scrolled = Gtk.ScrolledWindow(
+            vexpand=True, min_content_height=100
+        )
         scrolled.set_name("scroll-area")
         scrolled.set_child(listbox)
 
@@ -180,7 +242,6 @@ class App(Gtk.Application):
     def do_activate(self):
         window = Window(self, self.log)
         window.present()
-        self.log.write("ready")
 
 
 def main():

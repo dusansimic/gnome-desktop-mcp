@@ -11,7 +11,7 @@ lint:
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     cargo deny check
-    @if command -v shellcheck >/dev/null; then shellcheck ci/*.sh; else echo "shellcheck not installed, skipping"; fi
+    @if command -v shellcheck >/dev/null; then shellcheck ci/*.sh && shellcheck -s sh src/desktop/watchdog.sh; else echo "shellcheck not installed, skipping"; fi
 
 test-unit:
     cargo test --lib --bins

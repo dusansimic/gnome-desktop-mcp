@@ -6,7 +6,7 @@ An MCP server that lets an AI agent use a GNOME desktop: move the pointer, click
 
 ## Status
 
-Early development. Only the project setup and the `doctor` command exist today. The server itself is not usable yet.
+Early development. The `doctor` command works. The library can start an isolated headless GNOME desktop and drive it with pointer, keyboard, typing and paste input (checked by integration tests). The MCP server is not usable yet.
 
 ## Requirements
 
@@ -52,8 +52,7 @@ The desktop tests start their own private desktop and never touch your session b
 
 ## Planned
 
-- Isolated headless desktops and, as an opt-in, your real desktop
-- Pointer, keyboard, typing and paste
+- Your real desktop as an opt-in (live mode)
 - Screenshots and WebM recording
 - The MCP server over stdio
 - Finding widgets through accessibility (AT-SPI)

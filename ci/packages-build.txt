@@ -8,3 +8,6 @@ just
 cargo-deny
 ShellCheck
 git
+xkeyboard-config
+util-linux
+grep

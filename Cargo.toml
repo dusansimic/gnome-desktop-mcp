@@ -20,10 +20,14 @@ all = "warn"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
+kbvm = "0.2.0"
+rustix = { version = "1.1.7", features = ["process", "std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-zbus = "6.9.0"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "process", "fs", "io-util", "net", "sync", "signal"] }
+zbus = { version = "6.9.0", features = ["tokio"] }
 
 [dev-dependencies]
-rustix = { version = "1.1.7", features = ["process"] }
 tempfile = "3.27.0"
