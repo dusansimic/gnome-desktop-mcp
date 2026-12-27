@@ -72,6 +72,9 @@ impl Deref for TestDesktop {
     }
 }
 
+/// A slot of [`SLOTS`] that a detached desktop still uses.
+pub struct Slot(#[allow(dead_code)] Arc<SemaphorePermit<'static>>);
+
 pub async fn open(options: DesktopOptions) -> TestDesktop {
     let slots = SLOTS
         .acquire()
@@ -122,6 +125,18 @@ impl TestDesktop {
         let footprint = Footprint::of(&desktop);
         desktop.close().await;
         footprint
+    }
+
+    /// Hands the desktop over, for a test that closes it some other way (a registry, for
+    /// example). The returned guard keeps the slot until it is dropped.
+    pub fn detach(mut self) -> (Desktop, Slot) {
+        let desktop = self.desktop.take().expect("not closed");
+        (desktop, Slot(self._slots.clone()))
+    }
+
+    /// Closes normally and returns what the desktop reports about its recordings.
+    pub async fn detach_close(mut self) -> gnome_desktop_mcp::desktop::CloseReport {
+        self.desktop.take().expect("not closed").close().await
     }
 
     /// Drops without `close`, which must clean up as well.

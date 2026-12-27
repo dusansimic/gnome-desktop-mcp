@@ -34,6 +34,41 @@ pub const INHERITED_ENV: [&str; 9] = [
     "MESA_LOADER_DRIVER_OVERRIDE",
 ];
 
+/// Variables the caller may not set. They tie a desktop to its own bus, display and
+/// directories; setting one could point the Shell or an application at the caller's real
+/// session. `XDG_DATA_DIRS`, `LANG` and the like stay free.
+pub const PROTECTED_ENV: [&str; 12] = [
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "WAYLAND_DISPLAY",
+    "WAYLAND_SOCKET",
+    "DISPLAY",
+    "XAUTHORITY",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "GSETTINGS_BACKEND",
+];
+
+/// Checks extra environment variables for a desktop or an application on it.
+pub fn check_env(env: &[(String, String)]) -> Result<()> {
+    for (name, value) in env {
+        if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+            return Err(Error::InvalidArgument(format!(
+                "{name:?} is not a valid environment variable"
+            )));
+        }
+        if PROTECTED_ENV.contains(&name.as_str()) {
+            return Err(Error::InvalidArgument(format!(
+                "{name} cannot be set: the desktop sets it itself to stay apart from your session"
+            )));
+        }
+    }
+    Ok(())
+}
+
 const MAX_SOCKET_PATH: usize = 107;
 /// The longest socket we create below the runtime directory.
 const LONGEST_SOCKET: &str = "/at-spi/bus_0";
@@ -82,6 +117,7 @@ impl DesktopOptions {
         if !(1.0..=4.0).contains(&self.scale) {
             return bad("scale must be between 1 and 4");
         }
+        check_env(&self.env)?;
         if self.keyboard_layouts.is_empty() {
             return bad("at least one keyboard layout is needed");
         }
@@ -241,6 +277,7 @@ pub fn keyfile(layouts: &[String], notifications: bool) -> String {
          [org/gnome/desktop/interface]\n\
          toolkit-accessibility=true\n\
          enable-animations=false\n\
+         cursor-blink=false\n\
          enable-hot-corners=false\n\
          \n\
          [org/gnome/desktop/notifications]\n\
@@ -420,10 +457,12 @@ mod tests {
         assert!(text.contains("enabled-extensions=['gnome-desktop-mcp@dusansimic.dev']"));
         assert!(text.contains("sources=[('xkb', 'rs'), ('xkb', 'us')]"));
         assert!(text.contains("enable-hot-corners=false"));
+        // A blinking text cursor would keep the screen from ever being still.
+        assert!(text.contains("cursor-blink=false"));
         assert!(text.contains("show-banners=false"));
         assert!(keyfile(&["us".into()], true).contains("show-banners=true"));
         assert!(
-            text.lines().filter(|l| l.contains('=')).count() <= 9,
+            text.lines().filter(|l| l.contains('=')).count() <= 10,
             "trimmed"
         );
     }
@@ -476,6 +515,26 @@ mod tests {
                 "800x600"
             ]
         );
+    }
+
+    #[test]
+    fn variables_that_tie_a_desktop_to_its_own_session_cannot_be_set() {
+        let env = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
+        assert!(check_env(&env("LANG", "C.UTF-8")).is_ok());
+        assert!(check_env(&env("XDG_DATA_DIRS", "/opt/share")).is_ok());
+        for name in PROTECTED_ENV {
+            let e = check_env(&env(name, "x")).unwrap_err();
+            assert_eq!(e.code(), "invalid_argument", "{name}");
+            assert!(e.to_string().contains(name));
+        }
+        for bad in [("", "x"), ("A=B", "x"), ("A", "x\0y"), ("A\0", "x")] {
+            assert!(check_env(&env(bad.0, bad.1)).is_err(), "{bad:?}");
+        }
+        let options = DesktopOptions {
+            env: env("WAYLAND_DISPLAY", "wayland-0"),
+            ..Default::default()
+        };
+        assert!(options.validate().is_err());
     }
 
     #[test]

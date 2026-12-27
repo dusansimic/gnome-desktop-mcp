@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
 use crate::mutter::display_config::monitor_at;
@@ -114,13 +115,54 @@ struct State {
     clipboard: Option<Clipboard>,
 }
 
+/// Fires when the caller of an operation is gone.
+///
+/// Every step of an operation checks it, and every wait is a race against it, so an
+/// operation notices within one step (a pointer move of 16 ms, a typed key of 10 ms).
+#[derive(Clone)]
+struct Cancel(CancellationToken);
+
+impl Cancel {
+    fn check(&self) -> Result<()> {
+        if self.0.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Sleeps, but ends with [`Error::Cancelled`] as soon as the signal fires.
+    async fn sleep(&self, duration: Duration) -> Result<()> {
+        tokio::select! {
+            biased;
+            () = self.0.cancelled() => Err(Error::Cancelled),
+            () = sleep(duration) => Ok(()),
+        }
+    }
+
+    /// Waits for `fut`, but gives up with [`Error::Cancelled`] when the signal fires first.
+    async fn race<T>(&self, fut: impl Future<Output = T>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.0.cancelled() => Err(Error::Cancelled),
+            value = fut => Ok(value),
+        }
+    }
+}
+
 /// Pointer and keyboard input of one desktop.
 ///
-/// Every operation runs in a task of its own, so dropping the future that waits for it
-/// (a timeout, a cancelled request) cannot stop it halfway: the operation finishes, or
-/// fails, and its cleanup releases held keys and buttons and puts the clipboard back.
-/// An operation that was cancelled therefore still runs to its end, which is bounded by
-/// its own arguments (the duration of a drag, the length of a text).
+/// Every operation runs in a task of its own, so the caller's future is only a handle.
+/// When the caller drops it (a timeout, a request that the client cancelled), a guard
+/// fires the operation's cancel signal:
+///
+/// - an operation that still waits for the state lock never starts;
+/// - a running move, drag, scroll or typing stops at its next step, even in the middle
+///   of a sleep, and then cleans up: held keys and buttons are released and a pasted
+///   text's old clipboard is restored. The caller does not wait for that cleanup.
+///
+/// A later operation queues behind the cleanup, so it never sees a key or button held.
+/// [`Input::close`] cancels everything that runs, for the same reason.
 pub struct Input {
     inner: Arc<Inner>,
 }
@@ -132,6 +174,7 @@ impl Input {
             shell,
             layouts: Mutex::new(HashMap::new()),
             state: AsyncMutex::new(State::default()),
+            shutdown: CancellationToken::new(),
         };
         Self {
             inner: Arc::new(inner),
@@ -146,12 +189,19 @@ impl Input {
         &self.inner.shell
     }
 
-    /// Runs `op` to its end in its own task, whatever happens to the caller.
-    async fn run<T: Send + 'static>(
-        &self,
-        op: impl Future<Output = Result<T>> + Send + 'static,
-    ) -> Result<T> {
-        match tokio::spawn(op).await {
+    /// Runs `op` in its own task. Dropping the returned future cancels the task's
+    /// [`Cancel`], but lets the task finish its cleanup.
+    async fn run<T, F, Fut>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Inner>, Cancel) -> Fut,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        let token = self.inner.shutdown.child_token();
+        // Dropped with this future, or when the operation is done (then it is harmless).
+        let _guard = token.clone().drop_guard();
+        let task = tokio::spawn(op(self.inner.clone(), Cancel(token)));
+        match task.await {
             Ok(result) => result,
             Err(e) => match e.try_into_panic() {
                 Ok(panic) => std::panic::resume_unwind(panic),
@@ -163,8 +213,8 @@ impl Input {
 
     /// Run once after the session starts, before any typing.
     pub async fn warm_up(&self) -> Result<()> {
-        let inner = self.inner.clone();
-        self.run(async move { inner.warm_up().await }).await
+        self.run(|inner, cancel| async move { inner.warm_up(&cancel).await })
+            .await
     }
 
     /// Moves the pointer to logical desktop pixels and returns where it ended up.
@@ -174,8 +224,7 @@ impl Input {
         y: f64,
         duration: Option<Duration>,
     ) -> Result<(i32, i32)> {
-        let inner = self.inner.clone();
-        self.run(async move { inner.move_pointer(x, y, duration).await })
+        self.run(|inner, cancel| async move { inner.move_pointer(x, y, duration, &cancel).await })
             .await
     }
 
@@ -187,10 +236,11 @@ impl Input {
         count: u32,
         modifiers: &[Modifier],
     ) -> Result<(i32, i32)> {
-        let inner = self.inner.clone();
         let modifiers = modifiers.to_vec();
-        self.run(async move { inner.click(x, y, button, count, &modifiers).await })
-            .await
+        self.run(|inner, cancel| async move {
+            inner.click(x, y, button, count, &modifiers, &cancel).await
+        })
+        .await
     }
 
     pub async fn drag(
@@ -200,46 +250,42 @@ impl Input {
         button: Button,
         duration: Duration,
     ) -> Result<(i32, i32)> {
-        let inner = self.inner.clone();
-        self.run(async move { inner.drag(from, to, button, duration).await })
-            .await
+        self.run(
+            |inner, cancel| async move { inner.drag(from, to, button, duration, &cancel).await },
+        )
+        .await
     }
 
     /// Scrolls, after moving the pointer to `at` if given.
     pub async fn scroll(&self, at: Option<(f64, f64)>, amount: Scroll) -> Result<(i32, i32)> {
-        let inner = self.inner.clone();
-        self.run(async move { inner.scroll(at, amount).await })
+        self.run(|inner, cancel| async move { inner.scroll(at, amount, &cancel).await })
             .await
     }
 
     /// Presses a key or chord such as `Return` or `ctrl+shift+s`.
     pub async fn press_key(&self, chord: &str) -> Result<()> {
-        let inner = self.inner.clone();
         let chord = chord.to_owned();
-        self.run(async move { inner.press_key(&chord).await }).await
+        self.run(|inner, cancel| async move { inner.press_key(&chord, &cancel).await })
+            .await
     }
 
     /// Types text and returns the method that was used.
     pub async fn type_text(&self, text: &str, options: TypeOptions) -> Result<TypeMethod> {
-        let inner = self.inner.clone();
         let text = text.to_owned();
-        self.run(async move { inner.type_text(&text, options).await })
+        self.run(|inner, cancel| async move { inner.type_text(&text, options, &cancel).await })
             .await
     }
 
     /// Releases every key and button that is still down.
     pub async fn release_all(&self) {
+        // Not cancellable: it is the cleanup. It does not use the caller's signal.
         let inner = self.inner.clone();
-        let _ = self
-            .run(async move {
-                inner.release_all().await;
-                Ok(())
-            })
-            .await;
+        let _ = tokio::spawn(async move { inner.release_all().await }).await;
     }
 
-    /// Releases everything and ends the session.
+    /// Stops what runs, releases everything and ends the session.
     pub async fn close(self) {
+        self.inner.shutdown.cancel();
         self.release_all().await;
         self.inner.session.close().await;
     }
@@ -251,26 +297,40 @@ struct Inner {
     layouts: Mutex<HashMap<String, Arc<Layout>>>,
     /// One input operation at a time, so two callers never interleave keys.
     state: AsyncMutex<State>,
+    /// Parent of every operation's cancel signal; fires when the input is closed.
+    shutdown: CancellationToken,
 }
 
 impl Inner {
+    /// Waits for the state lock. An operation that is cancelled while it waits never starts.
+    async fn lock(&self, cancel: &Cancel) -> Result<MutexGuard<'_, State>> {
+        let st = cancel.race(self.state.lock()).await?;
+        cancel.check()?;
+        Ok(st)
+    }
+
     /// Run once after the session starts, before any typing.
-    async fn warm_up(&self) -> Result<()> {
-        let mut st = self.state.lock().await;
+    async fn warm_up(&self, cancel: &Cancel) -> Result<()> {
+        let mut st = self.lock(cancel).await?;
         let result = async {
             let shift = Key::Keysym(Modifier::Shift.keysym());
             self.send_events(&mut st, &press_events(&[], shift)).await?;
-            sleep(WARM_UP_DELAY).await;
-            Ok(())
+            cancel.sleep(WARM_UP_DELAY).await
         }
         .await;
         self.finish(&mut st, result).await
     }
 
     /// Moves the pointer to logical desktop pixels and returns where it ended up.
-    async fn move_pointer(&self, x: f64, y: f64, duration: Option<Duration>) -> Result<(i32, i32)> {
-        let mut st = self.state.lock().await;
-        let result = self.move_to(x, y, duration).await;
+    async fn move_pointer(
+        &self,
+        x: f64,
+        y: f64,
+        duration: Option<Duration>,
+        cancel: &Cancel,
+    ) -> Result<(i32, i32)> {
+        let mut st = self.lock(cancel).await?;
+        let result = self.move_to(x, y, duration, cancel).await;
         self.finish(&mut st, result).await
     }
 
@@ -281,24 +341,27 @@ impl Inner {
         button: Button,
         count: u32,
         modifiers: &[Modifier],
+        cancel: &Cancel,
     ) -> Result<(i32, i32)> {
         if count == 0 || count > 3 {
             return Err(Error::InvalidArgument("count must be 1, 2 or 3".into()));
         }
         let modifiers: Vec<Key> = modifiers.iter().map(|m| Key::Keysym(m.keysym())).collect();
-        let mut st = self.state.lock().await;
+        let mut st = self.lock(cancel).await?;
         let result = async {
-            let at = self.move_to(x, y, None).await?;
+            let at = self.move_to(x, y, None, cancel).await?;
             for &key in &modifiers {
+                cancel.check()?;
                 self.key_event(&mut st, KeyEvent { key, down: true })
                     .await?;
             }
             for i in 0..count {
                 if i > 0 {
-                    sleep(CLICK_HOLD).await;
+                    cancel.sleep(CLICK_HOLD).await?;
                 }
+                cancel.check()?;
                 self.button_event(&mut st, button, true).await?;
-                sleep(CLICK_HOLD).await;
+                cancel.sleep(CLICK_HOLD).await?;
                 self.button_event(&mut st, button, false).await?;
             }
             for &key in modifiers.iter().rev() {
@@ -317,13 +380,15 @@ impl Inner {
         to: (f64, f64),
         button: Button,
         duration: Duration,
+        cancel: &Cancel,
     ) -> Result<(i32, i32)> {
-        let mut st = self.state.lock().await;
+        let mut st = self.lock(cancel).await?;
         let result = async {
-            self.move_to(from.0, from.1, None).await?;
+            self.move_to(from.0, from.1, None, cancel).await?;
+            cancel.check()?;
             self.button_event(&mut st, button, true).await?;
-            let at = self.move_to(to.0, to.1, Some(duration)).await?;
-            sleep(CLICK_HOLD).await;
+            let at = self.move_to(to.0, to.1, Some(duration), cancel).await?;
+            cancel.sleep(CLICK_HOLD).await?;
             self.button_event(&mut st, button, false).await?;
             Ok(at)
         }
@@ -332,12 +397,18 @@ impl Inner {
     }
 
     /// Scrolls, after moving the pointer to `at` if given.
-    async fn scroll(&self, at: Option<(f64, f64)>, amount: Scroll) -> Result<(i32, i32)> {
-        let mut st = self.state.lock().await;
+    async fn scroll(
+        &self,
+        at: Option<(f64, f64)>,
+        amount: Scroll,
+        cancel: &Cancel,
+    ) -> Result<(i32, i32)> {
+        let mut st = self.lock(cancel).await?;
         let result = async {
             if let Some((x, y)) = at {
-                self.move_to(x, y, None).await?;
+                self.move_to(x, y, None, cancel).await?;
             }
+            cancel.check()?;
             match amount {
                 Scroll::Steps { dx, dy } => {
                     if dy != 0 {
@@ -362,22 +433,27 @@ impl Inner {
     }
 
     /// Presses a key or chord such as `Return` or `ctrl+shift+s`.
-    async fn press_key(&self, chord: &str) -> Result<()> {
+    async fn press_key(&self, chord: &str, cancel: &Cancel) -> Result<()> {
         let chord = parse_chord(chord)?;
-        let mut st = self.state.lock().await;
+        let mut st = self.lock(cancel).await?;
         let result = self.press_chord(&mut st, &chord).await;
         self.finish(&mut st, result).await
     }
 
     /// Types text and returns the method that was used.
-    async fn type_text(&self, text: &str, options: TypeOptions) -> Result<TypeMethod> {
-        let mut st = self.state.lock().await;
+    async fn type_text(
+        &self,
+        text: &str,
+        options: TypeOptions,
+        cancel: &Cancel,
+    ) -> Result<TypeMethod> {
+        let mut st = self.lock(cancel).await?;
         let result = async {
             let layout = self.active_layout().await?;
             let method = choose_method(&layout, text, options.method)?;
             match method {
-                TypeMethod::Paste => self.paste(&mut st, text, options.terminal).await?,
-                _ => self.type_keys(&mut st, &layout, text).await?,
+                TypeMethod::Paste => self.paste(&mut st, text, options.terminal, cancel).await?,
+                _ => self.type_keys(&mut st, &layout, text, cancel).await?,
             }
             Ok(method)
         }
@@ -391,7 +467,7 @@ impl Inner {
         self.release_held(&mut st).await;
     }
 
-    /// A failed operation must not leave keys or buttons down.
+    /// A failed or cancelled operation must not leave keys or buttons down.
     async fn finish<T>(&self, st: &mut State, result: Result<T>) -> Result<T> {
         if result.is_err() {
             self.release_held(st).await;
@@ -470,8 +546,15 @@ impl Inner {
         self.send_events(st, &press_events(&modifiers, key)).await
     }
 
-    async fn type_keys(&self, st: &mut State, layout: &Layout, text: &str) -> Result<()> {
+    async fn type_keys(
+        &self,
+        st: &mut State,
+        layout: &Layout,
+        text: &str,
+        cancel: &Cancel,
+    ) -> Result<()> {
         for c in text.chars() {
+            cancel.check()?;
             let keysym = layout
                 .keysym_for_char(c)
                 .ok_or_else(|| Error::KeyUnavailable {
@@ -480,27 +563,43 @@ impl Inner {
                 })?;
             self.send_events(st, &press_events(&[], Key::Keysym(keysym)))
                 .await?;
-            sleep(KEY_INTERVAL).await;
+            cancel.sleep(KEY_INTERVAL).await?;
         }
         Ok(())
     }
 
-    async fn paste(&self, st: &mut State, text: &str, terminal: bool) -> Result<()> {
+    async fn paste(
+        &self,
+        st: &mut State,
+        text: &str,
+        terminal: bool,
+        cancel: &Cancel,
+    ) -> Result<()> {
         if st.clipboard.is_none() {
             st.clipboard = Some(Clipboard::enable(&self.session).await?);
         }
         let chord = parse_chord(if terminal { "ctrl+shift+v" } else { "ctrl+v" })?;
         let mut clipboard = st.clipboard.take().expect("just enabled");
         let outcome = async {
+            cancel.check()?;
             let old = clipboard.read_text(&self.session).await?;
+            // From here on the clipboard is ours, so the old text must go back.
             let since = clipboard.offer(&self.session, text).await?;
+            let mut pressed = false;
             let pasted = async {
+                cancel.check()?;
+                pressed = true;
                 self.press_chord(st, &chord).await?;
-                clipboard.wait_served(since, PASTE_TIMEOUT).await
+                cancel
+                    .race(clipboard.wait_served(since, PASTE_TIMEOUT))
+                    .await?
             }
             .await;
-            sleep(PASTE_SETTLE).await;
-            // Put the old text back even if pasting failed.
+            if pressed {
+                // Cleanup, so it does not listen to the cancel signal. Replacing the
+                // selection before the application has the text makes GTK drop the paste.
+                sleep(PASTE_SETTLE).await;
+            }
             let restored = clipboard.restore(&self.session, old).await;
             pasted.and(restored)
         }
@@ -532,7 +631,13 @@ impl Inner {
     }
 
     /// Moves, then checks where the pointer really is, with one retry.
-    async fn move_to(&self, x: f64, y: f64, duration: Option<Duration>) -> Result<(i32, i32)> {
+    async fn move_to(
+        &self,
+        x: f64,
+        y: f64,
+        duration: Option<Duration>,
+        cancel: &Cancel,
+    ) -> Result<(i32, i32)> {
         self.stream_at(x, y)?;
         let (points, pause) = match duration {
             Some(d) if !d.is_zero() => {
@@ -543,19 +648,20 @@ impl Inner {
         };
         let last = points.len() - 1;
         for (i, &(px, py)) in points.iter().enumerate() {
+            cancel.check()?;
             // A path between monitors can cross a gap; only the target must be on a monitor.
             if i == last || self.stream_at(px, py).is_ok() {
                 self.send_motion(px, py).await?;
             }
             if i != last {
-                sleep(pause).await;
+                cancel.sleep(pause).await?;
             }
         }
 
         let expected = pointer::expected_pixel(x, y);
-        if self.pointer_reaches(expected).await?.is_none() {
+        if self.pointer_reaches(expected, cancel).await?.is_none() {
             self.send_motion(x, y).await?;
-            if self.pointer_reaches(expected).await?.is_none() {
+            if self.pointer_reaches(expected, cancel).await?.is_none() {
                 let actual = self.shell.pointer().await?;
                 return Err(Error::PointerMismatch {
                     expected_x: expected.0,
@@ -568,6 +674,7 @@ impl Inner {
         // Measured: when a move enters a window, the window drops the next button press
         // unless one more motion event follows the one that entered it. It has to come
         // after the first has been handled, or Mutter merges the two.
+        cancel.check()?;
         self.shell.wait_frame().await?;
         self.send_motion(x, y).await?;
         self.shell.wait_frame().await?;
@@ -575,7 +682,11 @@ impl Inner {
     }
 
     /// Mutter handles motion on another thread, so the Shell may need a moment to show it.
-    async fn pointer_reaches(&self, expected: (i32, i32)) -> Result<Option<(i32, i32)>> {
+    async fn pointer_reaches(
+        &self,
+        expected: (i32, i32),
+        cancel: &Cancel,
+    ) -> Result<Option<(i32, i32)>> {
         let deadline = Instant::now() + POINTER_READBACK;
         loop {
             let at = self.shell.pointer().await?;
@@ -585,7 +696,7 @@ impl Inner {
             if Instant::now() >= deadline {
                 return Ok(None);
             }
-            sleep(POINTER_POLL).await;
+            cancel.sleep(POINTER_POLL).await?;
         }
     }
 }

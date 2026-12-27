@@ -328,3 +328,31 @@ async fn two_desktops_record_at_the_same_time() {
     first.close().await.assert_clean();
     second.close().await.assert_clean();
 }
+
+/// A caller that gives up while a recording starts must not leave a recording nobody knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_was_given_up_leaves_no_recording_and_no_file() {
+    let desktop = open(options()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("abandoned.webm");
+
+    // Polled once, so the start is under way, then dropped.
+    let start = desktop.record_start(record_to(&path));
+    assert!(futures_util::FutureExt::now_or_never(start).is_none());
+
+    // The start holds the recordings back until it is through, so this sees its outcome.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(next) = desktop
+            .record_start(record_to(&dir.path().join("next.webm")))
+            .await
+        {
+            desktop.record_stop(&next.id, 0).await.unwrap();
+            break;
+        }
+        assert!(Instant::now() < deadline, "the monitor stays taken");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!path.exists());
+    assert!(desktop.recordings().await.is_empty());
+}

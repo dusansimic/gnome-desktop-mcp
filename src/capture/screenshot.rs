@@ -66,9 +66,10 @@ pub struct Screenshot {
     pub region: Rect,
     /// Image pixels per logical pixel: 1.5 on a 150% monitor, below 1 after downscaling.
     pub scale: f64,
-    /// True when no frame arrived for 100 ms before the image was taken. False when the
-    /// limit was reached (something keeps changing) or settling was switched off.
-    pub settled: bool,
+    /// Whether no frame arrived for 100 ms before the image was taken: `Some(false)` when
+    /// the limit was reached (something keeps changing), `None` when settling was switched
+    /// off, so nothing was checked.
+    pub settled: Option<bool>,
     pub monitor: usize,
 }
 
@@ -294,16 +295,21 @@ pub(crate) fn encode_png(image: RgbImage, out: (u32, u32)) -> Result<Vec<u8>> {
     Ok(png)
 }
 
-/// Waits until the stream has been quiet for [`QUIET`], or [`SETTLE_LIMIT`] has passed
-/// since `call`. True if the screen settled.
-async fn wait_settled(stream: &Stream, call: Instant) -> Result<bool> {
+/// Waits until the stream has been quiet for `quiet`, or `limit` has passed since `call`.
+/// True if the screen settled.
+async fn wait_settled(
+    stream: &Stream,
+    call: Instant,
+    quiet: Duration,
+    limit: Duration,
+) -> Result<bool> {
     let mut progress = stream.subscribe();
     loop {
         if let Some(reason) = stream.failure() {
             return Err(Error::Capture(reason));
         }
         let last = stream.latest().map(|f| f.at);
-        match settle_step(call, last, Instant::now(), QUIET, SETTLE_LIMIT) {
+        match settle_step(call, last, Instant::now(), quiet, limit) {
             Step::Settled => return Ok(true),
             Step::TimedOut => return Ok(false),
             Step::Wait(until) => {
@@ -339,7 +345,11 @@ impl Capture {
         let (monitor, region) = resolve_target(&self.monitors, &options, window_frame)?;
         let stream = &self.streams[monitor];
 
-        let settled = options.settle && wait_settled(stream, call).await?;
+        let settled = if options.settle {
+            Some(wait_settled(stream, call, QUIET, SETTLE_LIMIT).await?)
+        } else {
+            None
+        };
         self.ensure_open()?;
         if let Some(reason) = stream.failure() {
             return Err(Error::Capture(reason));
@@ -374,6 +384,29 @@ impl Capture {
             settled,
             monitor,
         })
+    }
+
+    /// Waits until a monitor showed no new frame for `quiet`, at most `timeout` from now.
+    /// Returns whether it did. A frame from before the call does not count.
+    pub async fn wait_still(
+        &self,
+        monitor: Option<usize>,
+        quiet: Duration,
+        timeout: Duration,
+    ) -> Result<bool> {
+        let call = Instant::now();
+        self.ensure_open()?;
+        let index = match monitor {
+            Some(i) if i < self.monitors.len() => i,
+            Some(i) => {
+                return Err(Error::InvalidArgument(format!(
+                    "monitor {i} does not exist; the desktop has {}",
+                    self.monitors.len()
+                )));
+            }
+            None => self.monitors.iter().position(|m| m.primary).unwrap_or(0),
+        };
+        wait_settled(&self.streams[index], call, quiet, timeout).await
     }
 
     /// Converts a pixel of an earlier screenshot to logical desktop pixels, for pointer

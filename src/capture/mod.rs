@@ -8,14 +8,14 @@ pub mod record;
 pub mod screenshot;
 pub mod stream;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 use zbus::Connection;
 
 use crate::error::{Error, Result};
 use crate::mutter::{Monitor, MutterSession};
-use record::Recorder;
+use record::{Recorder, RecordingInfo};
 use screenshot::Shots;
 pub use stream::Stream;
 
@@ -92,7 +92,7 @@ pub struct Capture {
     streams: Vec<Stream>,
     closed: watch::Receiver<bool>,
     shots: Mutex<Shots>,
-    recorder: Recorder,
+    recorder: Arc<Recorder>,
 }
 
 impl Capture {
@@ -112,7 +112,11 @@ impl Capture {
             stream.wait_first_frame().await?;
         }
         Ok(Self {
-            recorder: Recorder::new(conn.clone(), monitors.clone(), session.closed()),
+            recorder: Arc::new(Recorder::new(
+                conn.clone(),
+                monitors.clone(),
+                session.closed(),
+            )),
             monitors,
             streams,
             closed: session.closed(),
@@ -128,11 +132,13 @@ impl Capture {
         }
     }
 
-    /// Finishes the recordings that are still running, then stops the streams.
-    pub async fn close(self) {
-        self.recorder.finish_all().await;
+    /// Finishes the recordings that are still running, then stops the streams. Returns the
+    /// recordings nobody collected, with their files.
+    pub async fn close(self) -> Vec<RecordingInfo> {
+        let recordings = self.recorder.finish_all().await;
         // Stopping a pipeline waits for its threads.
         let _ = tokio::task::spawn_blocking(move || drop(self.streams)).await;
+        recordings
     }
 }
 

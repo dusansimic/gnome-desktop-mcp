@@ -14,13 +14,14 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{Stream, StreamExt};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use tokio::sync::{Notify, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 use zbus::Connection;
 
 use super::Capture;
@@ -35,6 +36,14 @@ pub const MAX_FPS: u32 = 60;
 pub const DEFAULT_MAX_DURATION: Duration = Duration::from_secs(10 * 60);
 pub const DEFAULT_SAMPLES: usize = 6;
 pub const MAX_SAMPLES: usize = 12;
+/// The default of the encoder, 256 kbit/s, smears a full desktop for seconds after every
+/// key frame. A still screen stays far below the target anyway.
+const BITRATE: u32 = 4_000_000;
+/// Keeps text readable in the first frame, which is the hardest one.
+const MAX_QUANTIZER: u32 = 30;
+/// How many recordings that ended by themselves are kept for `record_stop`. When more end,
+/// the record of the oldest is forgotten; its file stays where it is.
+pub const MAX_ENDED_KEPT: usize = 16;
 /// How long ending the file may take once the end of the stream was sent.
 const EOS_TIMEOUT: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -113,10 +122,13 @@ struct Finished {
     frames: u64,
     fps: u32,
     reason: StopReason,
+    ended: Instant,
 }
 
 struct Entry {
     monitor: usize,
+    path: PathBuf,
+    started: Instant,
     stop: Arc<Notify>,
     done: watch::Receiver<Option<Finished>>,
 }
@@ -127,12 +139,34 @@ impl Entry {
     }
 }
 
+/// A recording that `record_stop` has not collected yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingInfo {
+    pub id: String,
+    pub monitor: usize,
+    pub path: PathBuf,
+    pub state: RecordingState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordingState {
+    Running,
+    /// The file is finished. A recording that ended by itself stays here until collected.
+    Ended {
+        reason: StopReason,
+        duration: Duration,
+        frames: u64,
+    },
+}
+
+type Entries = Arc<tokio::sync::Mutex<HashMap<String, Entry>>>;
+
 pub(crate) struct Recorder {
     conn: Connection,
     monitors: Vec<Monitor>,
     closed: watch::Receiver<bool>,
     /// Held while a recording starts, so two starts cannot both take the same monitor.
-    entries: tokio::sync::Mutex<HashMap<String, Entry>>,
+    entries: Entries,
 }
 
 /// The pieces of a running recording that its task owns.
@@ -155,7 +189,7 @@ impl Recorder {
             conn,
             monitors,
             closed,
-            entries: tokio::sync::Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 
@@ -204,11 +238,14 @@ impl Recorder {
             stop.clone(),
             self.closed.clone(),
             done_tx,
+            self.entries.clone(),
         ));
         entries.insert(
             id.clone(),
             Entry {
                 monitor,
+                path: path.clone(),
+                started: Instant::now(),
                 stop,
                 done,
             },
@@ -263,7 +300,6 @@ impl Recorder {
             )));
         }
         let finished = self.finish(id).await?;
-        self.entries.lock().await.remove(id);
         let reason = finished.reason.clone();
         let decoded = {
             let finished = finished.clone();
@@ -280,6 +316,8 @@ impl Recorder {
             Err(_) if matches!(reason, StopReason::Failed(_)) => Vec::new(),
             Err(e) => return Err(e),
         };
+        // Only now: a caller that gave up during the decoding can still collect it.
+        self.entries.lock().await.remove(id);
         Ok(Recording {
             id: id.to_owned(),
             path: finished.path,
@@ -288,6 +326,13 @@ impl Recorder {
             reason,
             samples,
         })
+    }
+
+    /// Ends a recording that nobody will ask for and removes its file.
+    async fn discard(&self, started: &RecordingStarted) {
+        let _ = self.finish(&started.id).await;
+        self.entries.lock().await.remove(&started.id);
+        let _ = fs::remove_file(&started.path);
     }
 
     /// Asks the recording to end and waits until its file is complete.
@@ -314,23 +359,96 @@ impl Recorder {
         .await
     }
 
-    /// Ends every recording that is still running.
-    pub(crate) async fn finish_all(&self) {
+    /// Ends every recording that is still running, and lists all that were not collected.
+    pub(crate) async fn finish_all(&self) -> Vec<RecordingInfo> {
         let ids: Vec<String> = self.entries.lock().await.keys().cloned().collect();
         for id in ids {
             let _ = self.finish(&id).await;
         }
+        self.list().await
+    }
+
+    /// The recordings that are running or ended and not collected, oldest first.
+    pub(crate) async fn list(&self) -> Vec<RecordingInfo> {
+        let entries = self.entries.lock().await;
+        let mut found: Vec<_> = entries
+            .iter()
+            .map(|(id, e)| {
+                let state = match &*e.done.borrow() {
+                    None => RecordingState::Running,
+                    Some(f) => RecordingState::Ended {
+                        reason: f.reason.clone(),
+                        duration: f.duration,
+                        frames: f.frames,
+                    },
+                };
+                (
+                    e.started,
+                    RecordingInfo {
+                        id: id.clone(),
+                        monitor: e.monitor,
+                        path: e.path.clone(),
+                        state,
+                    },
+                )
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        found.into_iter().map(|(_, info)| info).collect()
+    }
+}
+
+/// Which ended recordings to forget so that at most `keep` remain: the ones that ended
+/// first. `ended` is the id and end time of each.
+fn oldest_ended(ended: &[(String, Instant)], keep: usize) -> Vec<String> {
+    let mut sorted: Vec<_> = ended.iter().collect();
+    sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let surplus = sorted.len().saturating_sub(keep);
+    sorted[..surplus].iter().map(|(id, _)| id.clone()).collect()
+}
+
+/// Forgets the records of the oldest ended recordings beyond [`MAX_ENDED_KEPT`]. Never
+/// touches a file.
+fn prune(entries: &mut HashMap<String, Entry>) {
+    let ended: Vec<_> = entries
+        .iter()
+        .filter_map(|(id, e)| Some((id.clone(), e.done.borrow().as_ref()?.ended)))
+        .collect();
+    for id in oldest_ended(&ended, MAX_ENDED_KEPT) {
+        entries.remove(&id);
     }
 }
 
 impl Capture {
     /// Starts recording a monitor. Returns once the first frame is being encoded.
+    ///
+    /// Runs in a task of its own, because a start that stops halfway would leave a cast and
+    /// an empty file behind. If the caller is gone by the end, the recording is discarded.
     pub async fn record_start(&self, options: RecordOptions) -> Result<RecordingStarted> {
-        self.recorder.start(options).await
+        let recorder = self.recorder.clone();
+        let abandoned = CancellationToken::new();
+        let _guard = abandoned.clone().drop_guard();
+        let task = tokio::spawn(async move {
+            let started = recorder.start(options).await?;
+            if abandoned.is_cancelled() {
+                recorder.discard(&started).await;
+                return Err(Error::Cancelled);
+            }
+            Ok(started)
+        });
+        task.await
+            .map_err(|e| Error::Capture(format!("the recording could not start: {e}")))?
+    }
+
+    /// The recordings that are running, or ended and not collected with
+    /// [`Capture::record_stop`] yet.
+    pub async fn recordings(&self) -> Vec<RecordingInfo> {
+        self.recorder.list().await
     }
 
     /// Ends a recording and returns the file with `samples` frames from it (at most 12).
-    /// Works also for a recording that has already ended by itself.
+    /// Works also for a recording that has already ended by itself, as long as it is among
+    /// the newest [`MAX_ENDED_KEPT`] of those.
     pub async fn record_stop(&self, id: &str, samples: usize) -> Result<Recording> {
         self.recorder.stop(id, samples).await
     }
@@ -359,7 +477,8 @@ fn pipeline_description(node_id: u32, fps: u32) -> String {
     format!(
         "pipewiresrc path={node_id} do-timestamp=true keepalive-time={keepalive_ms} ! \
          videorate name=rate skip-to-first=true ! video/x-raw,framerate={fps}/1 ! \
-         videoconvert ! queue ! vp8enc deadline=1 cpu-used=8 threads=2 ! webmmux ! \
+         videoconvert ! queue ! vp8enc deadline=1 cpu-used=8 threads=2 \
+         target-bitrate={BITRATE} max-quantizer={MAX_QUANTIZER} static-threshold=100 ! webmmux ! \
          filesink name=out"
     )
 }
@@ -442,6 +561,7 @@ async fn record(
     stop: Arc<Notify>,
     closed: watch::Receiver<bool>,
     done: watch::Sender<Option<Finished>>,
+    entries: Entries,
 ) {
     let mut eos_seen = false;
     // Biased: a desktop that is gone is the news, even if a stop was asked for as well.
@@ -483,7 +603,11 @@ async fn record(
         frames,
         fps: run.fps,
         reason,
+        ended: Instant::now(),
     }));
+    // This one may have pushed the oldest ended recording over the limit.
+    let mut guard = entries.lock().await;
+    prune(&mut guard);
 }
 
 /// Sends the end of the stream through the pipeline and waits until the muxer has written
@@ -775,6 +899,26 @@ mod tests {
             sample_times(ms(10), ms(33), 3),
             [Duration::ZERO; 3].to_vec()
         );
+    }
+
+    #[test]
+    fn the_oldest_ended_recordings_are_forgotten_first() {
+        let base = Instant::now();
+        let at = |s| base + Duration::from_secs(s);
+        let ended = [
+            ("c".to_owned(), at(3)),
+            ("a".to_owned(), at(1)),
+            ("d".to_owned(), at(4)),
+            ("b".to_owned(), at(2)),
+        ];
+        assert_eq!(oldest_ended(&ended, 4), Vec::<String>::new());
+        assert_eq!(oldest_ended(&ended, 3), ["a"]);
+        assert_eq!(oldest_ended(&ended, 1), ["a", "b", "c"]);
+        assert_eq!(oldest_ended(&ended, 0).len(), 4);
+        assert!(oldest_ended(&[], 2).is_empty());
+        // The same end time: the id decides, so the result does not vary between runs.
+        let tied = [("y".to_owned(), at(1)), ("x".to_owned(), at(1))];
+        assert_eq!(oldest_ended(&tied, 1), ["x"]);
     }
 
     #[test]

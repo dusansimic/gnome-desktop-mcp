@@ -40,10 +40,10 @@ async fn a_screenshot_right_after_a_click_shows_its_result_50_of_50() {
         assert_eq!(
             shot_colour(&shot, indicator),
             Some(expected),
-            "round {round}, settled: {}",
+            "round {round}, settled: {:?}",
             shot.settled
         );
-        assert!(shot.settled, "round {round} never settled");
+        assert_eq!(shot.settled, Some(true), "round {round} never settled");
     }
     let clicks = fixture
         .events_of("click")
@@ -62,7 +62,7 @@ async fn an_idle_desktop_gives_identical_settled_screenshots() {
     let second = desktop.screenshot(Default::default()).await.unwrap();
 
     for shot in [&first, &second] {
-        assert!(shot.settled);
+        assert_eq!(shot.settled, Some(true));
         assert_eq!((shot.width, shot.height), (1280, 800));
         assert_eq!(shot.region, Rect::new(0, 0, 1280, 800));
         assert_eq!(shot.scale, 1.0);
@@ -91,7 +91,7 @@ async fn a_screenshot_waits_for_a_quiet_screen_and_is_quick_when_nothing_moves()
     let started = Instant::now();
     let idle = desktop.screenshot(Default::default()).await.unwrap();
     let idle_time = started.elapsed();
-    assert!(idle.settled);
+    assert_eq!(idle.settled, Some(true));
     assert!(idle_time >= Duration::from_millis(100), "{idle_time:?}");
 
     let (x, y) = fixture.center("button");
@@ -104,7 +104,7 @@ async fn a_screenshot_waits_for_a_quiet_screen_and_is_quick_when_nothing_moves()
     let after_click = desktop.screenshot(Default::default()).await.unwrap();
     let click_time = started.elapsed();
     eprintln!("screenshot latency at 1280x800: idle {idle_time:?}, after a click {click_time:?}");
-    assert!(after_click.settled);
+    assert_eq!(after_click.settled, Some(true));
 
     let started = Instant::now();
     let now = desktop
@@ -115,7 +115,7 @@ async fn a_screenshot_waits_for_a_quiet_screen_and_is_quick_when_nothing_moves()
         .await
         .unwrap();
     eprintln!("without settling: {:?}", started.elapsed());
-    assert!(!now.settled, "settled is only true when it was checked");
+    assert_eq!(now.settled, None, "nothing was checked");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -133,7 +133,7 @@ async fn constant_animation_is_reported_as_not_settled() {
         .await;
     let started = Instant::now();
     let moving = desktop.screenshot(Default::default()).await.unwrap();
-    assert!(!moving.settled);
+    assert_eq!(moving.settled, Some(false));
     let took = started.elapsed();
     assert!(
         took >= Duration::from_millis(950) && took < Duration::from_millis(1500),
@@ -146,12 +146,13 @@ async fn constant_animation_is_reported_as_not_settled() {
             e["active"] == false
         })
         .await;
-    assert!(
+    assert_eq!(
         desktop
             .screenshot(Default::default())
             .await
             .unwrap()
-            .settled
+            .settled,
+        Some(true)
     );
 }
 

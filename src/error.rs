@@ -11,6 +11,11 @@ pub enum Error {
     StartupFailed(String),
     #[error("the desktop is closed")]
     DesktopClosed,
+    #[error("there is no desktop {0:?}")]
+    UnknownDesktop(String),
+    /// The caller gave up (its future was dropped) or the desktop is closing.
+    #[error("the operation was cancelled")]
+    Cancelled,
     #[error("at most {0} isolated desktops can be open in one process")]
     TooManyDesktops(usize),
     #[error("point ({x}, {y}) is outside every monitor")]
@@ -38,10 +43,16 @@ pub enum Error {
     WindowNotFound(u64),
     #[error("monitor {0} is already being recorded")]
     RecordingActive(usize),
-    #[error("there is no recording {0:?}")]
+    #[error(
+        "there is no recording {0:?}; it was collected already, or it ended long ago and was forgotten (its file is kept)"
+    )]
     UnknownRecording(String),
     #[error("{} already exists and is not overwritten", .0.display())]
     FileExists(std::path::PathBuf),
+    #[error("no application {0:?} is installed on this desktop")]
+    AppNotFound(String),
+    #[error("cannot start the application: {0}")]
+    LaunchFailed(String),
     #[error("the helper extension failed: {0}")]
     Extension(String),
     #[error("invalid argument: {0}")]
@@ -82,6 +93,8 @@ impl Error {
         match self {
             Self::StartupFailed(_) => "startup_failed",
             Self::DesktopClosed => "desktop_closed",
+            Self::UnknownDesktop(_) => "unknown_desktop",
+            Self::Cancelled => "cancelled",
             Self::TooManyDesktops(_) => "too_many_desktops",
             Self::OutOfBounds { .. } => "out_of_bounds",
             Self::RegionOutOfBounds(_) => "out_of_bounds",
@@ -95,6 +108,8 @@ impl Error {
             Self::RecordingActive(_) => "recording_active",
             Self::UnknownRecording(_) => "unknown_recording",
             Self::FileExists(_) => "file_exists",
+            Self::AppNotFound(_) => "app_not_found",
+            Self::LaunchFailed(_) => "launch_failed",
             Self::Extension(_) => "extension_failed",
             Self::InvalidArgument(_) => "invalid_argument",
             Self::Timeout { .. } => "timeout",
@@ -104,49 +119,74 @@ impl Error {
     }
 }
 
+/// One error of every kind with its code, for tests that must cover all of them.
+#[cfg(test)]
+pub(crate) fn examples() -> Vec<(Error, &'static str)> {
+    vec![
+        (Error::StartupFailed("x".into()), "startup_failed"),
+        (Error::DesktopClosed, "desktop_closed"),
+        (Error::UnknownDesktop("x".into()), "unknown_desktop"),
+        (Error::Cancelled, "cancelled"),
+        (Error::AppNotFound("x".into()), "app_not_found"),
+        (Error::LaunchFailed("x".into()), "launch_failed"),
+        (Error::TooManyDesktops(4), "too_many_desktops"),
+        (Error::OutOfBounds { x: 1.0, y: 2.0 }, "out_of_bounds"),
+        (
+            Error::PointerMismatch {
+                expected_x: 1,
+                expected_y: 2,
+                actual_x: 3,
+                actual_y: 4,
+            },
+            "pointer_mismatch",
+        ),
+        (
+            Error::KeyUnavailable {
+                key: "v".into(),
+                layout: "rs".into(),
+            },
+            "key_unavailable",
+        ),
+        (Error::Clipboard("x".into()), "clipboard_failed"),
+        (Error::RegionOutOfBounds("x".into()), "out_of_bounds"),
+        (Error::Capture("x".into()), "capture_failed"),
+        (Error::UnknownShot(3), "unknown_shot"),
+        (Error::WindowNotFound(3), "window_not_found"),
+        (Error::RecordingActive(0), "recording_active"),
+        (Error::UnknownRecording("x".into()), "unknown_recording"),
+        (Error::FileExists("/a".into()), "file_exists"),
+        (
+            Error::InvalidKey {
+                key: "x".into(),
+                reason: "y".into(),
+            },
+            "invalid_key",
+        ),
+        (Error::Extension("x".into()), "extension_failed"),
+        (Error::InvalidArgument("x".into()), "invalid_argument"),
+        (Error::Io(io::Error::other("x")), "io_error"),
+        (Error::Dbus(zbus::Error::Failure("x".into())), "dbus_error"),
+        (
+            Error::DbusFdo(zbus::fdo::Error::Failed("x".into())),
+            "dbus_error",
+        ),
+        (
+            Error::Timeout {
+                what: "x".into(),
+                seconds: 1.0,
+            },
+            "timeout",
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn codes_are_stable() {
-        let cases: Vec<(Error, &str)> = vec![
-            (Error::StartupFailed("x".into()), "startup_failed"),
-            (Error::DesktopClosed, "desktop_closed"),
-            (Error::TooManyDesktops(4), "too_many_desktops"),
-            (Error::OutOfBounds { x: 1.0, y: 2.0 }, "out_of_bounds"),
-            (
-                Error::PointerMismatch {
-                    expected_x: 1,
-                    expected_y: 2,
-                    actual_x: 3,
-                    actual_y: 4,
-                },
-                "pointer_mismatch",
-            ),
-            (
-                Error::KeyUnavailable {
-                    key: "v".into(),
-                    layout: "rs".into(),
-                },
-                "key_unavailable",
-            ),
-            (Error::Clipboard("x".into()), "clipboard_failed"),
-            (Error::RegionOutOfBounds("x".into()), "out_of_bounds"),
-            (Error::Capture("x".into()), "capture_failed"),
-            (Error::UnknownShot(3), "unknown_shot"),
-            (Error::WindowNotFound(3), "window_not_found"),
-            (Error::RecordingActive(0), "recording_active"),
-            (Error::UnknownRecording("x".into()), "unknown_recording"),
-            (Error::FileExists("/a".into()), "file_exists"),
-            (
-                Error::Timeout {
-                    what: "x".into(),
-                    seconds: 1.0,
-                },
-                "timeout",
-            ),
-        ];
+        let cases = examples();
         for (error, code) in cases {
             assert_eq!(error.code(), code, "{error}");
         }

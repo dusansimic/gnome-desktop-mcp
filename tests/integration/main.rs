@@ -7,5 +7,6 @@ mod keyboard;
 mod monitors;
 mod pointer;
 mod recording;
+mod server_support;
 mod session;
 mod support;

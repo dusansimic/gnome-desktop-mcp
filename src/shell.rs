@@ -38,6 +38,19 @@ pub struct Window {
     pub buffer: [i32; 4],
 }
 
+impl Window {
+    /// Whether a logical pixel is inside the window's frame.
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let [fx, fy, w, h] = self.frame;
+        x >= fx && y >= fy && x < fx + w && y < fy + h
+    }
+}
+
+/// The window on top at a pixel. The Shell lists windows from bottom to top.
+pub fn window_at(windows: &[Window], x: i32, y: i32) -> Option<&Window> {
+    windows.iter().rev().find(|w| w.contains(x, y))
+}
+
 #[derive(Clone)]
 pub struct ShellClient {
     proxy: HelperProxy<'static>,
@@ -114,6 +127,32 @@ mod tests {
         assert!(EXTENSION_JS.lines().count() < 150);
         assert!(!EXTENSION_JS.contains("eval"));
         assert!(EXTENSION_JS.contains(BUS_NAME));
+    }
+
+    fn window(id: u64, frame: [i32; 4]) -> Window {
+        Window {
+            id,
+            title: String::new(),
+            app_id: String::new(),
+            pid: 1,
+            focused: false,
+            monitor: 0,
+            frame,
+            buffer: frame,
+        }
+    }
+
+    #[test]
+    fn the_topmost_window_under_a_pixel_is_the_last_one_listed() {
+        let windows = [window(1, [0, 0, 100, 100]), window(2, [50, 50, 100, 100])];
+        assert_eq!(window_at(&windows, 10, 10).map(|w| w.id), Some(1));
+        assert_eq!(window_at(&windows, 60, 60).map(|w| w.id), Some(2));
+        assert_eq!(window_at(&windows, 149, 149).map(|w| w.id), Some(2));
+        // The frame ends before its right and bottom edge pixel.
+        assert!(window_at(&windows, 150, 150).is_none());
+        assert!(window_at(&windows, 100, 10).is_none());
+        assert!(window_at(&windows, -1, 5).is_none());
+        assert!(window_at(&[], 0, 0).is_none());
     }
 
     #[test]

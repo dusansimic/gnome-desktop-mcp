@@ -8,7 +8,7 @@ use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -18,12 +18,12 @@ use zbus::Connection;
 use zbus::fdo::DBusProxy;
 use zbus::names::BusName;
 
-use super::Launched;
 use super::config::{
-    ALLOWED_SERVICES, DesktopOptions, Dirs, bus_config, child_env, keyfile, monitors_xml,
-    shell_args,
+    ALLOWED_SERVICES, DesktopOptions, Dirs, bus_config, check_env, child_env, keyfile,
+    monitors_xml, shell_args,
 };
 use super::watchdog::{self, Watchdog};
+use super::{AppState, Launched, apps};
 use crate::doctor::{self, SystemProbe};
 use crate::error::{CALL_TIMEOUT, Error, Result, within};
 use crate::shell::{BUS_NAME as EXTENSION_BUS_NAME, EXTENSION_JS, EXTENSION_METADATA};
@@ -55,13 +55,21 @@ impl Drop for Slot {
     }
 }
 
+/// A program started with [`Isolated::launch`].
+struct App {
+    pid: u32,
+    child: Child,
+    /// Set once the program has ended. Kept, so its end can still be reported.
+    exit: Option<ExitStatus>,
+}
+
 /// The processes and directories of one isolated desktop. Dropping it cleans up.
 pub(super) struct Isolated {
     dirs: Dirs,
     env: BTreeMap<String, String>,
     wayland_display: String,
     children: Vec<(String, Child)>,
-    apps: Mutex<Vec<Child>>,
+    apps: Mutex<Vec<App>>,
     app_count: AtomicU32,
     pgid: Option<i32>,
     watchdog: Option<Watchdog>,
@@ -131,6 +139,15 @@ impl Isolated {
         let Some((program, args)) = command.split_first() else {
             return Err(Error::InvalidArgument("the command is empty".into()));
         };
+        check_env(env)?;
+        if let Some(cwd) = cwd
+            && !cwd.is_dir()
+        {
+            return Err(Error::InvalidArgument(format!(
+                "cwd {} is not a directory",
+                cwd.display()
+            )));
+        }
         let n = self.app_count.fetch_add(1, Ordering::SeqCst);
         let log = self.dirs.logs().join(format!("app-{n}.log"));
         let mut app_env = self.env.clone();
@@ -140,17 +157,39 @@ impl Isolated {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
-        let child = cmd.spawn().map_err(|e| {
-            Error::Io(std::io::Error::new(
-                e.kind(),
-                format!("start {program}: {e}"),
-            ))
-        })?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| Error::LaunchFailed(format!("start {program}: {e}")))?;
         let pid = child.id();
-        let mut apps = self.apps.lock().expect("apps lock");
-        apps.retain_mut(|c| c.try_wait().is_ok_and(|s| s.is_none()));
-        apps.push(child);
+        self.apps.lock().expect("apps lock").push(App {
+            pid,
+            child,
+            exit: None,
+        });
         Ok(Launched { pid, log })
+    }
+
+    /// Whether a program started with [`Self::launch`] still runs.
+    pub(super) fn app_state(&self, pid: u32) -> Option<AppState> {
+        let mut apps = self.apps.lock().expect("apps lock");
+        let app = apps.iter_mut().find(|a| a.pid == pid)?;
+        if app.exit.is_none() {
+            app.exit = app.child.try_wait().ok().flatten();
+        }
+        Some(match app.exit {
+            None => AppState::Running,
+            Some(status) => AppState::Exited {
+                code: status.code(),
+            },
+        })
+    }
+
+    /// Where the applications on this desktop find desktop files.
+    pub(super) fn data_dirs(&self) -> Vec<PathBuf> {
+        apps::data_dirs(
+            self.env.get("XDG_DATA_HOME").map(String::as_str),
+            self.env.get("XDG_DATA_DIRS").map(String::as_str),
+        )
     }
 
     async fn boot(&mut self, options: &DesktopOptions) -> Result<Connection> {
@@ -342,7 +381,12 @@ impl Isolated {
             );
         }
         let apps = self.apps.get_mut().expect("apps lock").iter_mut();
-        reap(self.children.iter_mut().map(|(_, c)| c).chain(apps));
+        reap(
+            self.children
+                .iter_mut()
+                .map(|(_, c)| c)
+                .chain(apps.map(|a| &mut a.child)),
+        );
         for dir in [&self.dirs.runtime, &self.dirs.base] {
             if dir.exists() {
                 eprintln!("gnome-desktop-mcp: {} was not removed", dir.display());
@@ -400,10 +444,20 @@ fn group_members(pgid: i32) -> Vec<i32> {
         .collect()
 }
 
-pub(crate) fn random_token() -> Result<String> {
-    let mut bytes = [0u8; 4];
+fn random_hex<const N: usize>() -> Result<String> {
+    let mut bytes = [0u8; N];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Eight hex digits: names the directories of a desktop and the files of a recording.
+pub(crate) fn random_token() -> Result<String> {
+    random_hex::<4>()
+}
+
+/// Sixteen hex digits, for ids that a caller must not be able to guess by counting.
+pub(crate) fn random_id() -> Result<String> {
+    random_hex::<8>()
 }
 
 fn runtime_parent_pipewire() -> Result<PathBuf> {
@@ -495,6 +549,10 @@ mod tests {
         let a = random_token().unwrap();
         let b = random_token().unwrap();
         assert_eq!(a.len(), 8);
+        assert_ne!(a, b);
+        let (a, b) = (random_id().unwrap(), random_id().unwrap());
+        assert_eq!(a.len(), 16);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
     }
 
