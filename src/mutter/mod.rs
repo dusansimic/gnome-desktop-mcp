@@ -17,6 +17,7 @@ use zbus::{OwnedFd, OwnedObjectPath, Variant};
 
 use crate::error::{CALL_TIMEOUT, Error, Result, within};
 pub use display_config::Monitor;
+use display_config::{DisplayConfigProxy, MonitorsChangedStream};
 use remote_desktop::{RemoteDesktopProxy, RemoteDesktopSessionProxy};
 use screen_cast::{ScreenCastProxy, ScreenCastSessionProxy, ScreenCastStreamProxy};
 
@@ -41,6 +42,31 @@ pub struct MutterSession {
     streams: Vec<MonitorStream>,
     closed: watch::Receiver<bool>,
     watcher: JoinHandle<()>,
+    /// Why the monitors are no longer those of the streams, once that is so.
+    layout: watch::Receiver<Option<String>>,
+    layout_watcher: JoinHandle<()>,
+}
+
+/// Whether the message of a failed `CreateSession` says that GNOME has switched remote
+/// access off. GNOME Shell does that while the lock screen or the login screen is up
+/// (`inhibit_remote_access`, see `js/ui/main.js`); Mutter then refuses with "Session
+/// creation inhibited".
+pub fn is_inhibited(message: &str) -> bool {
+    message.contains("Session creation inhibited")
+}
+
+/// True for the error that Mutter gives for a stream that no longer exists.
+fn is_unknown_stream(message: &str) -> bool {
+    message.contains("Unknown stream")
+}
+
+/// Makes the refusal of a session a `desktop_locked` error, and leaves other errors alone.
+fn refused(e: Error) -> Error {
+    if is_inhibited(&e.to_string()) {
+        Error::DesktopLocked
+    } else {
+        e
+    }
 }
 
 impl MutterSession {
@@ -48,14 +74,22 @@ impl MutterSession {
     /// session is linked to the remote desktop session, and only the remote desktop
     /// session is started.
     pub async fn new(conn: &Connection) -> Result<Self> {
+        // Listening comes first: a change between reading the monitors and listening would
+        // be missed.
+        let changes = DisplayConfigProxy::new(conn)
+            .await?
+            .receive_monitors_changed()
+            .await?;
         let monitors = display_config::current_monitors(conn).await?;
+        let opened = monitors.clone();
 
         let rd_path = within(
             "RemoteDesktop.CreateSession",
             CALL_TIMEOUT,
             RemoteDesktopProxy::new(conn).await?.create_session(),
         )
-        .await?;
+        .await
+        .map_err(refused)?;
         let rd = session_proxy(conn, rd_path).await?;
         let session_id = within("SessionId", CALL_TIMEOUT, rd.session_id()).await?;
 
@@ -66,7 +100,8 @@ impl MutterSession {
             CALL_TIMEOUT,
             ScreenCastProxy::new(conn).await?.create_session(options),
         )
-        .await?;
+        .await
+        .map_err(refused)?;
         let sc = ScreenCastSessionProxy::builder(conn)
             .path(sc_path)
             .build()
@@ -89,33 +124,77 @@ impl MutterSession {
                 .build()
                 .await?;
             let added = stream.receive_pipe_wire_stream_added().await?;
+            // The rectangle that the stream is mapped to is the one to aim at. A size
+            // worked out from the mode can be off by the rounding rules of Mutter.
+            let monitor = match within("Stream.Parameters", CALL_TIMEOUT, stream.parameters()).await
+            {
+                Ok(parameters) => match screen_cast::layout_of(&parameters) {
+                    Some((position, size)) => monitor.with_layout(position, size),
+                    None => monitor,
+                },
+                Err(_) => monitor,
+            };
             pending.push((monitor, path, added));
         }
 
-        within("RemoteDesktop.Start", CALL_TIMEOUT, rd.start()).await?;
+        // GNOME can end the session while we set it up: the user pressed stop, or locked the
+        // screen. Calls then fail in several ways, or never answer. The end wins.
+        let ended = || *closed.0.borrow();
+        within("RemoteDesktop.Start", CALL_TIMEOUT, rd.start())
+            .await
+            .map_err(refused)
+            .map_err(|e| if ended() { Error::SessionEnded } else { e })?;
 
         let mut streams = Vec::new();
         for (monitor, path, mut added) in pending {
-            let signal = within("PipeWireStreamAdded", STREAM_TIMEOUT, async {
-                added.next().await.ok_or(Error::DesktopClosed)
+            let mut gone = closed.0.clone();
+            let waited = within("PipeWireStreamAdded", STREAM_TIMEOUT, async {
+                tokio::select! {
+                    signal = added.next() => signal.ok_or(Error::DesktopClosed),
+                    _ = gone.wait_for(|c| *c) => Err(Error::SessionEnded),
+                }
             })
-            .await?;
+            .await;
+            let signal = waited.map_err(|e| if ended() { Error::SessionEnded } else { e })?;
             streams.push(MonitorStream {
                 monitor,
                 stream_path: path.to_string(),
                 node_id: signal.args()?.node_id,
             });
         }
+        let (layout, layout_watcher) = spawn_layout_watcher(conn.clone(), changes, opened);
         Ok(Self {
             rd,
             streams,
             closed: closed.0,
             watcher: closed.1,
+            layout,
+            layout_watcher,
         })
     }
 
     pub fn monitors(&self) -> &[MonitorStream] {
         &self.streams
+    }
+
+    /// Why the streams no longer match the monitors, or `None` while they do. A monitor
+    /// that was plugged in or out, or got another scale, position or size, ends up here.
+    pub fn layout_change(&self) -> Option<String> {
+        self.layout.borrow().clone()
+    }
+
+    /// A receiver for [`Self::layout_change`], for the capture side.
+    pub fn layout(&self) -> watch::Receiver<Option<String>> {
+        self.layout.clone()
+    }
+
+    /// Fails with `monitors_changed` once the monitors differ from those of the streams.
+    /// Aiming with the old layout would put the pointer in the wrong place.
+    pub fn ensure_layout(&self) -> Result<()> {
+        match self.layout_change() {
+            Some(reason) => Err(Error::MonitorsChanged(reason)),
+            None => Ok(()),
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -177,13 +256,34 @@ impl MutterSession {
     /// `x` and `y` are in the pixels of the monitor's stream.
     pub async fn motion_absolute(&self, stream: &MonitorStream, x: f64, y: f64) -> Result<()> {
         self.ensure_open()?;
-        within(
+        self.ensure_layout()?;
+        let sent = within(
             "NotifyPointerMotionAbsolute",
             CALL_TIMEOUT,
             self.rd
                 .notify_pointer_motion_absolute(&stream.stream_path, x, y),
         )
-        .await
+        .await;
+        match sent {
+            Err(e) if is_unknown_stream(&e.to_string()) => Err(self.stream_gone(e).await),
+            other => other,
+        }
+    }
+
+    /// Mutter drops the streams of a monitor that changed a moment before our own watcher
+    /// sees the change. A call in that gap fails with "Unknown stream". Wait a short time
+    /// for the watcher, so that the error names the real cause.
+    async fn stream_gone(&self, error: Error) -> Error {
+        let mut layout = self.layout.clone();
+        let changed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            layout.wait_for(Option::is_some),
+        )
+        .await;
+        match self.layout_change() {
+            Some(reason) if changed.is_ok() => Error::MonitorsChanged(reason),
+            _ => error,
+        }
     }
 
     /// Axis 0 is vertical, 1 is horizontal; positive steps scroll down or right.
@@ -232,6 +332,7 @@ impl MutterSession {
 impl Drop for MutterSession {
     fn drop(&mut self) {
         self.watcher.abort();
+        self.layout_watcher.abort();
     }
 }
 
@@ -296,6 +397,28 @@ impl CastSession {
     }
 }
 
+/// Starts a task that notes why the monitors differ from `opened`, as soon as they do.
+/// `MonitorsChanged` also comes for changes that leave the layout as it is, so every
+/// signal is followed by a look at the monitors, and only a difference counts.
+fn spawn_layout_watcher(
+    conn: Connection,
+    mut changes: MonitorsChangedStream,
+    opened: Vec<Monitor>,
+) -> (watch::Receiver<Option<String>>, JoinHandle<()>) {
+    let (tx, rx) = watch::channel(None);
+    let task = tokio::spawn(async move {
+        while changes.next().await.is_some() {
+            let now = display_config::current_monitors(&conn).await;
+            let now = now.as_deref().map_err(ToString::to_string);
+            if let Some(reason) = display_config::describe_change(&opened, now) {
+                let _ = tx.send(Some(reason));
+                return;
+            }
+        }
+    });
+    (rx, task)
+}
+
 async fn session_proxy(
     conn: &Connection,
     path: OwnedObjectPath,
@@ -333,4 +456,35 @@ async fn spawn_watcher(
         let _ = tx.send(true);
     });
     Ok((rx, task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_session_is_a_locked_desktop() {
+        let e = refused(Error::StartupFailed(
+            "CreateSession: Session creation inhibited".into(),
+        ));
+        assert_eq!(e.code(), "desktop_locked");
+        assert!(is_inhibited(
+            "org.freedesktop.DBus.Error.Failed: Session creation inhibited"
+        ));
+    }
+
+    #[test]
+    fn an_unknown_stream_is_recognised() {
+        assert!(is_unknown_stream(
+            "D-Bus: org.freedesktop.DBus.Error.Failed: Unknown stream"
+        ));
+        assert!(!is_unknown_stream("Unknown session"));
+    }
+
+    #[test]
+    fn other_errors_are_left_alone() {
+        let e = refused(Error::StartupFailed("no such object".into()));
+        assert_eq!(e.code(), "startup_failed");
+        assert!(!is_inhibited("something else"));
+    }
 }

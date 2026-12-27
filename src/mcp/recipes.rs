@@ -80,15 +80,24 @@ fn source(path: Option<&str>, inline: Option<&str>) -> Result<String> {
     }
 }
 
-pub async fn recipe_validate(_cx: Cx, args: RecipeValidateArgs) -> Result<Output> {
+/// A recipe may say `mode: live` only if the server was started with `--allow-live`.
+fn permissions(cx: &Cx) -> recipe::ParseOptions {
+    recipe::ParseOptions {
+        allow_live: cx.registry.live_policy().is_allowed(),
+    }
+}
+
+pub async fn recipe_validate(cx: Cx, args: RecipeValidateArgs) -> Result<Output> {
     let text = source(args.path.as_deref(), args.recipe.as_deref())?;
-    Ok(match recipe::parse(&text, &args.vars) {
-        Ok(recipe) => Output::data(&plan(&recipe)),
-        Err(problems) => Output::data(&InvalidOut {
-            valid: false,
-            problems: problems.0,
-        }),
-    })
+    Ok(
+        match recipe::parse_with(&text, &args.vars, &permissions(&cx)) {
+            Ok(recipe) => Output::data(&plan(&recipe)),
+            Err(problems) => Output::data(&InvalidOut {
+                valid: false,
+                problems: problems.0,
+            }),
+        },
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -112,7 +121,7 @@ pub async fn recipe_run(cx: Cx, args: RecipeRunArgs) -> Result<Output> {
         }
         None => None,
     };
-    let recipe = recipe::parse(&text, &args.vars)
+    let recipe = recipe::parse_with(&text, &args.vars, &permissions(&cx))
         .map_err(|problems| Error::InvalidRecipe(problems.to_string()))?;
     let run = cx.runs.start(StartRequest {
         recipe,

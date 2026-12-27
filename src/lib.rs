@@ -2,6 +2,7 @@ pub mod capture;
 pub mod desktop;
 pub mod doctor;
 pub mod error;
+pub mod extension;
 pub mod input;
 pub mod mcp;
 pub mod mutter;

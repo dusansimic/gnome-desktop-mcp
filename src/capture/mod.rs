@@ -91,6 +91,8 @@ pub struct Capture {
     monitors: Vec<Monitor>,
     streams: Vec<Stream>,
     closed: watch::Receiver<bool>,
+    /// Why the monitors no longer match the streams, see [`MutterSession::layout_change`].
+    layout: watch::Receiver<Option<String>>,
     shots: Mutex<Shots>,
     recorder: Arc<Recorder>,
 }
@@ -116,19 +118,25 @@ impl Capture {
                 conn.clone(),
                 monitors.clone(),
                 session.closed(),
+                session.layout(),
             )),
             monitors,
             streams,
             closed: session.closed(),
+            layout: session.layout(),
             shots: Mutex::new(Shots::default()),
         })
     }
 
+    /// Fails when the desktop ended, or when its monitors are not those of the streams any
+    /// more: a frame of the old layout would show the wrong place.
     fn ensure_open(&self) -> Result<()> {
         if *self.closed.borrow() {
-            Err(Error::DesktopClosed)
-        } else {
-            Ok(())
+            return Err(Error::DesktopClosed);
+        }
+        match self.layout.borrow().clone() {
+            Some(reason) => Err(Error::MonitorsChanged(reason)),
+            None => Ok(()),
         }
     }
 

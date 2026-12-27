@@ -1,6 +1,6 @@
 use std::process::Command;
 
-const EXPECTED_CHECKS: [&str; 15] = [
+const EXPECTED_CHECKS: [&str; 19] = [
     "gnome-shell",
     "dbus-daemon",
     "at-spi-bus-launcher",
@@ -16,12 +16,18 @@ const EXPECTED_CHECKS: [&str; 15] = [
     "gst:appsink",
     "logind",
     "extension",
+    "live:session",
+    "live:shell",
+    "live:extension",
+    "live:accessibility",
 ];
 
 #[test]
 fn doctor_json_is_well_formed() {
     let output = Command::new(env!("CARGO_BIN_EXE_gnome-desktop-mcp"))
         .args(["doctor", "--json"])
+        // Doctor only reads, but a test must not reach the session of whoever runs it.
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .output()
         .expect("run the binary");
 

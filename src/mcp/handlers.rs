@@ -45,12 +45,16 @@ fn png(bytes: &[u8]) -> ContentBlock {
 }
 
 pub async fn desktop_open(cx: Cx, args: DesktopOpenArgs) -> Result<Output> {
-    let options = args.options()?;
-    let opened = cx.registry.open(options, &cx.cancel).await?;
+    let opened = match args.plan()? {
+        OpenPlan::Isolated(options) => cx.registry.open(options, &cx.cancel).await?,
+        OpenPlan::Live => cx.registry.open_live(&cx.cancel).await?,
+    };
     Ok(Output::data(&OpenOut {
         desktop_id: opened.id,
+        mode: if opened.live { "live" } else { "isolated" },
         monitors: results::monitors(&opened.monitors),
         log_dir: opened.log_dir.display().to_string(),
+        warnings: opened.warnings,
     }))
 }
 

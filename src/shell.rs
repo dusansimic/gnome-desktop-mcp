@@ -24,6 +24,100 @@ trait Helper {
     fn get_input_source(&self) -> zbus::Result<String>;
 }
 
+/// The lock screen, as GNOME Shell itself exports it. The well-known name
+/// `org.gnome.ScreenSaver` belongs to a separate service that D-Bus may have to start; the
+/// Shell's own name is always there, and asking it starts nothing.
+#[proxy(
+    interface = "org.gnome.ScreenSaver",
+    default_service = "org.gnome.Shell.ScreenShield",
+    default_path = "/org/gnome/ScreenSaver"
+)]
+trait ScreenShield {
+    fn get_active(&self) -> zbus::Result<bool>;
+}
+
+/// The switch for toolkit accessibility, which is what the desktop setting
+/// "Always show accessibility menu" and screen readers turn on.
+#[proxy(
+    interface = "org.a11y.Status",
+    default_service = "org.a11y.Bus",
+    default_path = "/org/a11y/bus"
+)]
+trait A11yStatus {
+    #[zbus(property)]
+    fn is_enabled(&self) -> zbus::Result<bool>;
+}
+
+#[proxy(
+    interface = "org.gnome.Shell",
+    default_service = "org.gnome.Shell",
+    default_path = "/org/gnome/Shell"
+)]
+trait GnomeShell {
+    #[zbus(property)]
+    fn overview_active(&self) -> zbus::Result<bool>;
+}
+
+/// Whether the lock screen is up. This is the state in which GNOME Shell switches remote
+/// access off (`inhibit_remote_access`); it only reads, and never locks or unlocks.
+/// There is a short time (about 0.3 s, while the lock screen fades in) in which the Shell
+/// has switched remote access off but still answers false.
+///
+/// A Shell without a lock screen (it has none when logind cannot lock the session, as in
+/// containers) does not own the name. It cannot be locked, so the answer is `false`.
+pub async fn screen_locked(conn: &Connection) -> Result<bool> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let name =
+        zbus::names::BusName::try_from("org.gnome.Shell.ScreenShield").expect("valid bus name");
+    if !within("NameHasOwner", CALL_TIMEOUT, dbus.name_has_owner(name)).await? {
+        return Ok(false);
+    }
+    let proxy = ScreenShieldProxy::new(conn).await.map_err(failed)?;
+    within("ScreenShield.GetActive", CALL_TIMEOUT, async {
+        proxy.get_active().await.map_err(failed)
+    })
+    .await
+}
+
+/// Whether the overview is showing. Read fresh each time.
+pub async fn overview_active(conn: &Connection) -> Result<bool> {
+    let proxy = GnomeShellProxy::builder(conn)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(failed)?;
+    within("OverviewActive", CALL_TIMEOUT, async {
+        proxy.overview_active().await.map_err(failed)
+    })
+    .await
+}
+
+/// Whether applications of this session offer their accessibility tree. Only reads: the
+/// switch is never turned on from here. A session without the accessibility bus counts as off.
+pub async fn accessibility_enabled(conn: &Connection) -> Result<bool> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let name = zbus::names::BusName::try_from("org.a11y.Bus").expect("valid bus name");
+    if !within("NameHasOwner", CALL_TIMEOUT, dbus.name_has_owner(name)).await? {
+        return Ok(false);
+    }
+    let proxy = A11yStatusProxy::builder(conn)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(failed)?;
+    within("org.a11y.Status.IsEnabled", CALL_TIMEOUT, async {
+        proxy.is_enabled().await.map_err(failed)
+    })
+    .await
+}
+
+/// Whether the helper extension is on the bus: loaded, enabled and running.
+pub async fn extension_running(conn: &Connection) -> Result<bool> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let name = zbus::names::BusName::try_from(BUS_NAME).expect("valid bus name");
+    within("NameHasOwner", CALL_TIMEOUT, dbus.name_has_owner(name)).await
+}
+
 /// A window as the Shell sees it. Rectangles are `[x, y, width, height]` in logical pixels.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Window {

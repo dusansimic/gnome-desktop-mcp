@@ -10,17 +10,26 @@ Optional environment, for the tests of accessibility and widget search:
 - GDM_FIXTURE_STALL_MS: block the main loop for this long in the click handler of the
   button, before anything changes. It stands for an app (or a slow machine) that answers
   late, so a screenshot must not be taken while the app has not drawn the result yet.
+- GDM_FIXTURE_PASTE_STALL_MS: block the main loop for this long when Ctrl+V arrives, before the
+  window handles it. It stands for an app that is busy when a paste comes, so it reads the
+  clipboard late.
 - GDM_FIXTURE_APP_ID: the application id (default dev.dusansimic.GnomeDesktopMcpFixture). Two
   fixtures with the same id are one app: the second one only opens windows in the first.
 - GDM_FIXTURE_WINDOWS: how many windows to open, all with that title (default 1).
+- GDM_FIXTURE_COPY_IMAGE=1: the app puts a small picture on the clipboard when F9 is
+  pressed in its window (as image/png and other image types). Every "clipboard" event lists the formats on offer.
+- GDM_FIXTURE_COPY_HTML=1: the app puts the text "rich" and the same text as HTML on the
+  clipboard when F8 is pressed in its window.
 - GDM_FIXTURE_EXTRAS=1: a row with a password field, a check button, a popover menu and
   a popover with a button, and a button that makes a label appear and disappear.
 """
 
 import json
 import os
+import struct
 import sys
 import time
+import zlib
 
 import gi
 
@@ -32,6 +41,8 @@ from gi.repository import Gdk, Gio, GLib, Graphene, Gtk
 APP_ID = os.environ.get("GDM_FIXTURE_APP_ID", "dev.dusansimic.GnomeDesktopMcpFixture")
 TITLE = os.environ.get("GDM_FIXTURE_TITLE", "GDM Fixture")
 EXTRAS = os.environ.get("GDM_FIXTURE_EXTRAS") == "1"
+COPY_IMAGE = os.environ.get("GDM_FIXTURE_COPY_IMAGE") == "1"
+COPY_HTML = os.environ.get("GDM_FIXTURE_COPY_HTML") == "1"
 PASSWORD = "s3cret-pa55word"
 
 # The indicator is red until the button was pressed an odd number of times, then green.
@@ -40,6 +51,34 @@ CSS = b"""
 #indicator { background-color: rgb(220, 30, 30); }
 #indicator.on { background-color: rgb(30, 200, 30); }
 """
+
+
+def _mime_types(formats):
+    """The mime types on offer."""
+    return sorted(formats.get_mime_types() or [])
+
+
+def _picture():
+    """A 16x16 picture in two colours, as the bytes of a PNG file."""
+    width = height = 16
+    rows = b""
+    for y in range(height):
+        row = b"".join(
+            bytes((200, 40, 40) if (x + y) % 2 else (40, 40, 200)) for x in range(width)
+        )
+        rows += b"\x00" + row
+
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
 
 
 class EventLog:
@@ -98,8 +137,16 @@ class Window(Gtk.ApplicationWindow):
         clipboard = self.get_display().get_clipboard()
         clipboard.connect(
             "changed",
-            lambda c: self.log.write("clipboard", local=c.is_local()),
+            lambda c: self.log.write(
+                "clipboard",
+                local=c.is_local(),
+                formats=_mime_types(c.get_formats()),
+            ),
         )
+        if COPY_IMAGE:
+            # Mutter takes a selection only with the serial of a key press, so the picture
+            # goes on the clipboard when F9 is pressed in the window.
+            self._picture_copied = False
         self._build_drag_area(box)
         self._build_scroll_area(box)
         self._widgets = {
@@ -117,6 +164,30 @@ class Window(Gtk.ApplicationWindow):
             self._build_extras(box)
         self._last_bounds = None
         self.add_tick_callback(self._report_when_laid_out)
+
+    def _copy_picture(self):
+        if COPY_IMAGE and not self._picture_copied:
+            self._picture_copied = True
+            self.get_display().get_clipboard().set_content(
+                Gdk.ContentProvider.new_for_bytes(
+                    "image/png", GLib.Bytes.new(_picture())
+                )
+            )
+
+    def _copy_html(self):
+        if COPY_HTML:
+            self.get_display().get_clipboard().set_content(
+                Gdk.ContentProvider.new_union(
+                    [
+                        Gdk.ContentProvider.new_for_bytes(
+                            "text/plain;charset=utf-8", GLib.Bytes.new(b"rich")
+                        ),
+                        Gdk.ContentProvider.new_for_bytes(
+                            "text/html", GLib.Bytes.new(b"<b>rich</b>")
+                        ),
+                    ]
+                )
+            )
 
     def _report_when_laid_out(self, _widget, _clock):
         """Logs where every widget is, relative to the window, whenever that changes.
@@ -153,6 +224,7 @@ class Window(Gtk.ApplicationWindow):
             self.indicator.add_css_class("on")
         else:
             self.indicator.remove_css_class("on")
+        self.log.write("clicked", count=self.clicks)
 
     def on_buffer_changed(self, buffer):
         text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
@@ -199,10 +271,24 @@ class Window(Gtk.ApplicationWindow):
                     keycode=keycode,
                     state=int(state),
                 )
+                or (keyval == Gdk.KEY_F9 and self._copy_picture())
+                or (keyval == Gdk.KEY_F8 and self._copy_html())
+                or self._stall_on_paste(keyval, state)
                 or False
             ),
         )
         widget.add_controller(keys)
+
+    def _stall_on_paste(self, keyval, state):
+        """Stands for an app that is busy when Ctrl+V arrives. Never handles the key."""
+        stall = int(os.environ.get("GDM_FIXTURE_PASTE_STALL_MS", "0"))
+        if (
+            stall
+            and keyval in (Gdk.KEY_v, Gdk.KEY_V)
+            and state & Gdk.ModifierType.CONTROL_MASK
+        ):
+            time.sleep(stall / 1000)
+        return False
 
     def _build_picture_row(self, box):
         """Widgets for screenshot tests: a colour that a click flips, and an animation."""

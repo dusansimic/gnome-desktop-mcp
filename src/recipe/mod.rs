@@ -27,7 +27,7 @@ mod validate;
 pub mod vars;
 
 pub use manager::{Run, Runs, Snapshot, StartRequest};
-pub use parse::parse;
+pub use parse::{Options as ParseOptions, parse, parse_with};
 pub use problem::{Problem, Problems};
 pub use schema::{Action, ActionKind, Recipe, Step};
 

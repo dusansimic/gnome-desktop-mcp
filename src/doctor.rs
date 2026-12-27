@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::extension::{self, Installed, Running};
 use crate::shell::EXTENSION_UUID;
 
 const SUPPORTED_SHELL_MAJOR: u32 = 50;
@@ -124,6 +125,21 @@ pub trait Probe {
     fn run(&self, program: &Path, args: &[&str]) -> Result<String, String>;
     /// Whether `name` has an owner on the system bus.
     fn system_bus_name_has_owner(&self, name: &str) -> Result<bool, String>;
+    /// The text of a file, or `None` if it cannot be read.
+    fn read_file(&self, path: &Path) -> Option<String>;
+    /// What the session says about live mode, or `None` if there is no session bus in the
+    /// environment. Only reads: it never changes anything in the session.
+    fn session(&self) -> Option<SessionFacts>;
+}
+
+/// What a session bus tells, for the checks of live mode. A field is `None` when it could
+/// not be asked.
+#[derive(Debug, Clone, Default)]
+pub struct SessionFacts {
+    pub shell_version: Option<String>,
+    pub extension: Option<Running>,
+    pub helper_on_bus: Option<bool>,
+    pub accessibility: Option<bool>,
 }
 
 pub fn run(probe: &dyn Probe) -> Report {
@@ -142,6 +158,12 @@ pub fn run(probe: &dyn Probe) -> Report {
     checks.extend(GST_ELEMENTS.iter().map(|e| check_gst_element(probe, e)));
     checks.push(check_logind(probe));
     checks.push(check_extension(probe));
+    // Live mode: warnings only. An isolated desktop needs none of this.
+    let session = probe.session();
+    checks.push(check_live_session(probe));
+    checks.push(check_live_shell(session.as_ref()));
+    checks.push(check_live_extension(probe, session.as_ref()));
+    checks.push(check_live_accessibility(session.as_ref()));
     Report::new(checks)
 }
 
@@ -283,8 +305,180 @@ fn check_extension(probe: &dyn Probe) -> Check {
     }
 }
 
+const LIVE_ONLY: &str = "only needed for live mode";
+
+fn check_live_session(probe: &dyn Probe) -> Check {
+    const NAME: &str = "live:session";
+    match probe.env("XDG_SESSION_TYPE").as_deref() {
+        Some("wayland") => Check::ok(NAME, "this is a Wayland session"),
+        Some(other) if !other.is_empty() => Check::warn(
+            NAME,
+            format!("the session type is {other}; live mode needs Wayland"),
+            LIVE_ONLY,
+        ),
+        _ => Check::warn(
+            NAME,
+            "XDG_SESSION_TYPE is not set; this is not a graphical session",
+            "run doctor from a terminal in the session you want to control (live mode only)",
+        ),
+    }
+}
+
+fn check_live_shell(session: Option<&SessionFacts>) -> Check {
+    const NAME: &str = "live:shell";
+    let Some(session) = session else {
+        return Check::warn(
+            NAME,
+            "no session bus in the environment (DBUS_SESSION_BUS_ADDRESS is not set)",
+            LIVE_ONLY,
+        );
+    };
+    let Some(version) = &session.shell_version else {
+        return Check::warn(
+            NAME,
+            "the session bus has no GNOME Shell that answers",
+            "live mode needs GNOME Shell in the session you run the server in",
+        );
+    };
+    match parse_shell_major(&format!("GNOME Shell {version}")) {
+        Some(SUPPORTED_SHELL_MAJOR) => Check::ok(NAME, format!("GNOME Shell {version} is running")),
+        _ => Check::warn(
+            NAME,
+            format!("the running GNOME Shell {version} is not tested"),
+            &format!("use GNOME {SUPPORTED_SHELL_MAJOR}; other versions may break"),
+        ),
+    }
+}
+
+/// The helper extension in the session of the user: installed, current, enabled, running.
+fn check_live_extension(probe: &dyn Probe, session: Option<&SessionFacts>) -> Check {
+    const NAME: &str = "live:extension";
+    const INSTALL: &str = "run `gnome-desktop-mcp extension install`, then log out and in";
+    let dir = extension::install_dir(
+        probe.env("XDG_DATA_HOME").as_deref(),
+        probe.env("HOME").as_deref(),
+    )
+    .ok();
+    let installed = match &dir {
+        Some(dir) => {
+            let metadata = probe.read_file(&dir.join("metadata.json"));
+            let js = probe.read_file(&dir.join("extension.js"));
+            if metadata.is_none() && js.is_none() {
+                Installed::Missing
+            } else {
+                extension::judge(
+                    metadata.as_deref(),
+                    js.as_deref(),
+                    &dir.display().to_string(),
+                )
+            }
+        }
+        None => Installed::Missing,
+    };
+    let running = session.and_then(|s| s.extension.as_ref());
+    let embedded = extension::embedded_version();
+    match (&installed, running) {
+        (Installed::Foreign { reason }, _) => Check::warn(NAME, reason.clone(), LIVE_ONLY),
+        (Installed::Missing, Some(r)) if r.active => {
+            Check::ok(NAME, "running (installed outside your data folder)")
+        }
+        (Installed::Missing, _) => Check::warn(
+            NAME,
+            format!("{EXTENSION_UUID} is not installed in your data folder"),
+            INSTALL,
+        ),
+        (
+            Installed::Ours {
+                version,
+                current: false,
+            },
+            _,
+        ) => Check::warn(
+            NAME,
+            format!(
+                "installed version {} differs from this program's version {embedded}",
+                version.map_or("unknown".to_owned(), |v| v.to_string())
+            ),
+            "run `gnome-desktop-mcp extension install` to update it, then log out and in",
+        ),
+        (Installed::Ours { .. }, None) => Check::ok(
+            NAME,
+            format!("installed, version {embedded}; the Shell could not be asked if it runs"),
+        ),
+        (Installed::Ours { .. }, Some(r)) if !r.known => Check::warn(
+            NAME,
+            "installed, but the running Shell does not know it yet",
+            "log out and in, then run `gnome-desktop-mcp extension install` to enable it",
+        ),
+        (Installed::Ours { .. }, Some(r)) if r.extensions_off => Check::warn(
+            NAME,
+            "installed, but all extensions are switched off in GNOME",
+            "switch extensions on again in GNOME to use live mode",
+        ),
+        (Installed::Ours { .. }, Some(r)) if !r.enabled => Check::warn(
+            NAME,
+            "installed, but not enabled",
+            &format!(
+                "run `gnome-desktop-mcp extension install` or `gnome-extensions enable {EXTENSION_UUID}`"
+            ),
+        ),
+        (Installed::Ours { .. }, Some(r)) if !r.active => Check::warn(
+            NAME,
+            "enabled, but it does not run (it may need a log out and in)",
+            "look at `journalctl --user -b | grep -i desktop-mcp`",
+        ),
+        (Installed::Ours { .. }, Some(r)) if r.version != Some(embedded) => Check::warn(
+            NAME,
+            format!(
+                "the running extension has version {}, the installed one {embedded}",
+                r.version.map_or("unknown".to_owned(), |v| v.to_string())
+            ),
+            "log out and in to load the installed version",
+        ),
+        (Installed::Ours { .. }, Some(_)) => Check::ok(
+            NAME,
+            format!("installed, enabled and running, version {embedded}"),
+        ),
+    }
+}
+
+fn check_live_accessibility(session: Option<&SessionFacts>) -> Check {
+    const NAME: &str = "live:accessibility";
+    match session.and_then(|s| s.accessibility) {
+        Some(true) => Check::ok(NAME, "accessibility is on in the session"),
+        Some(false) => Check::warn(
+            NAME,
+            "accessibility is off in the session",
+            "ui_find and element targets fail on a live desktop; screenshots and input work. This server never turns it on; do it yourself if you want elements",
+        ),
+        None => Check::warn(NAME, "the session was not asked", LIVE_ONLY),
+    }
+}
+
 /// The real machine.
-pub struct SystemProbe;
+pub struct SystemProbe {
+    /// Whether the session bus of the environment may be asked. Tests that must not reach
+    /// a session turn it off.
+    pub ask_session: bool,
+}
+
+impl SystemProbe {
+    /// The machine as it is: the session bus of the environment is asked, read-only.
+    pub const fn new() -> Self {
+        Self { ask_session: true }
+    }
+
+    /// Never asks the session bus, whatever the environment says.
+    pub const fn without_session() -> Self {
+        Self { ask_session: false }
+    }
+}
+
+impl Default for SystemProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Probe for SystemProbe {
     fn find_in_path(&self, program: &str) -> Option<PathBuf> {
@@ -325,6 +519,59 @@ impl Probe for SystemProbe {
         });
         rx.recv_timeout(TIMEOUT)
             .map_err(|_| format!("timed out after {}s", TIMEOUT.as_secs()))?
+    }
+
+    fn read_file(&self, path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn session(&self) -> Option<SessionFacts> {
+        if !self.ask_session {
+            return None;
+        }
+        // Only the variable: a guess at `$XDG_RUNTIME_DIR/bus` is not made here.
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .filter(|a| !a.is_empty())?;
+        let (tx, rx) = mpsc::channel();
+        // Every call has its own timeout, but the thread can still be abandoned.
+        thread::spawn(move || {
+            let facts = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .map(|rt| rt.block_on(read_session(&address)));
+            let _ = tx.send(facts);
+        });
+        Some(
+            rx.recv_timeout(TIMEOUT * 4)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        )
+    }
+}
+
+/// Reads, never writes: a property, a dictionary and a name owner.
+async fn read_session(address: &str) -> SessionFacts {
+    let accessibility = async {
+        let conn = zbus::connection::Builder::address(address)
+            .build()
+            .await
+            .ok()?;
+        crate::shell::accessibility_enabled(&conn).await.ok()
+    };
+    let (shell_version, extension, helper_on_bus, accessibility) = tokio::join!(
+        extension::shell_version(address),
+        extension::running(address),
+        extension::helper_on_bus(address),
+        accessibility,
+    );
+    SessionFacts {
+        shell_version,
+        extension,
+        helper_on_bus,
+        accessibility,
     }
 }
 
@@ -376,7 +623,12 @@ mod tests {
         env: HashMap<String, String>,
         outputs: HashMap<String, Result<String, String>>,
         logind: Option<Result<bool, String>>,
+        contents: HashMap<PathBuf, String>,
+        session: Option<SessionFacts>,
     }
+
+    const EXT_DIR: &str =
+        "/home/u/.local/share/gnome-shell/extensions/gnome-desktop-mcp@dusansimic.dev";
 
     impl FakeProbe {
         /// A machine where every check passes.
@@ -407,6 +659,27 @@ mod tests {
                     .insert(format!("gst-inspect-1.0 --exists {e}"), Ok(String::new()));
             }
             p.logind = Some(Ok(true));
+            p.env.insert("XDG_SESSION_TYPE".into(), "wayland".into());
+            p.contents.insert(
+                format!("{EXT_DIR}/metadata.json").into(),
+                crate::shell::EXTENSION_METADATA.into(),
+            );
+            p.contents.insert(
+                format!("{EXT_DIR}/extension.js").into(),
+                crate::shell::EXTENSION_JS.into(),
+            );
+            p.session = Some(SessionFacts {
+                shell_version: Some("50.6".into()),
+                extension: Some(Running {
+                    known: true,
+                    enabled: true,
+                    active: true,
+                    version: Some(extension::embedded_version()),
+                    extensions_off: false,
+                }),
+                helper_on_bus: Some(true),
+                accessibility: Some(true),
+            });
             p
         }
     }
@@ -431,6 +704,12 @@ mod tests {
         }
         fn system_bus_name_has_owner(&self, _: &str) -> Result<bool, String> {
             self.logind.clone().unwrap_or(Err("no bus".into()))
+        }
+        fn read_file(&self, path: &Path) -> Option<String> {
+            self.contents.get(path).cloned()
+        }
+        fn session(&self) -> Option<SessionFacts> {
+            self.session.clone()
         }
     }
 
@@ -586,6 +865,146 @@ mod tests {
         p.files
             .push(format!("/data/gnome-shell/extensions/{EXTENSION_UUID}/metadata.json").into());
         assert_eq!(status_of(&run(&p), "extension"), Status::Ok);
+    }
+
+    fn live_checks(p: &FakeProbe) -> Vec<Check> {
+        run(p)
+            .checks
+            .into_iter()
+            .filter(|c| c.name.starts_with("live:"))
+            .collect()
+    }
+
+    #[test]
+    fn a_healthy_session_passes_every_live_check() {
+        let checks = live_checks(&FakeProbe::healthy());
+        let names: Vec<_> = checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "live:session",
+                "live:shell",
+                "live:extension",
+                "live:accessibility"
+            ]
+        );
+        assert!(checks.iter().all(|c| c.status == Status::Ok), "{checks:#?}");
+    }
+
+    #[test]
+    fn live_checks_only_warn_and_never_fail_the_report() {
+        // No session at all: a server on a headless machine or in CI.
+        let mut p = FakeProbe::healthy();
+        p.session = None;
+        p.env.remove("XDG_SESSION_TYPE");
+        p.contents.clear();
+        let report = run(&p);
+        assert!(report.ok());
+        for check in live_checks(&p) {
+            assert_eq!(check.status, Status::Warn, "{check:?}");
+            assert!(check.hint.is_some());
+        }
+    }
+
+    #[test]
+    fn the_session_type_must_be_wayland() {
+        let mut p = FakeProbe::healthy();
+        p.env.insert("XDG_SESSION_TYPE".into(), "x11".into());
+        assert_eq!(status_of(&run(&p), "live:session"), Status::Warn);
+    }
+
+    #[test]
+    fn an_untested_running_shell_warns() {
+        let mut p = FakeProbe::healthy();
+        p.session.as_mut().unwrap().shell_version = Some("49.1".into());
+        assert_eq!(status_of(&run(&p), "live:shell"), Status::Warn);
+        p.session.as_mut().unwrap().shell_version = None;
+        assert_eq!(status_of(&run(&p), "live:shell"), Status::Warn);
+    }
+
+    #[test]
+    fn the_extension_states_have_each_a_message_and_a_hint() {
+        let ext = |p: &FakeProbe| {
+            live_checks(p)
+                .into_iter()
+                .find(|c| c.name == "live:extension")
+                .unwrap()
+        };
+        // Running, but not from our folder: a system-wide install is fine.
+        let mut p = FakeProbe::healthy();
+        p.contents.clear();
+        assert_eq!(ext(&p).status, Status::Ok);
+        p.session.as_mut().unwrap().extension = None;
+        assert!(ext(&p).message.contains("not installed"));
+        assert!(ext(&p).hint.unwrap().contains("extension install"));
+
+        let mut p = FakeProbe::healthy();
+        p.contents
+            .insert(format!("{EXT_DIR}/extension.js").into(), "// old".into());
+        assert!(ext(&p).message.contains("differs"));
+
+        let mut p = FakeProbe::healthy();
+        p.session
+            .as_mut()
+            .unwrap()
+            .extension
+            .as_mut()
+            .unwrap()
+            .known = false;
+        assert!(ext(&p).message.contains("does not know"));
+
+        let mut p = FakeProbe::healthy();
+        p.session
+            .as_mut()
+            .unwrap()
+            .extension
+            .as_mut()
+            .unwrap()
+            .enabled = false;
+        assert!(ext(&p).message.contains("not enabled"));
+
+        let mut p = FakeProbe::healthy();
+        p.session
+            .as_mut()
+            .unwrap()
+            .extension
+            .as_mut()
+            .unwrap()
+            .active = false;
+        assert!(ext(&p).message.contains("does not run"));
+
+        let mut p = FakeProbe::healthy();
+        p.session
+            .as_mut()
+            .unwrap()
+            .extension
+            .as_mut()
+            .unwrap()
+            .version = Some(0);
+        assert!(ext(&p).message.contains("running extension has version 0"));
+
+        // Another extension in our folder is reported, and nothing more.
+        let mut p = FakeProbe::healthy();
+        p.contents.insert(
+            format!("{EXT_DIR}/metadata.json").into(),
+            r#"{"uuid":"x@y"}"#.into(),
+        );
+        assert_eq!(ext(&p).status, Status::Warn);
+    }
+
+    #[test]
+    fn accessibility_off_is_a_warning_with_the_consequence() {
+        let mut p = FakeProbe::healthy();
+        p.session.as_mut().unwrap().accessibility = Some(false);
+        let report = run(&p);
+        assert!(report.ok());
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "live:accessibility")
+            .unwrap();
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.hint.as_ref().unwrap().contains("never turns it on"));
     }
 
     #[test]

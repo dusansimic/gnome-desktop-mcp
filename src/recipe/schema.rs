@@ -23,6 +23,9 @@ pub struct Recipe {
     /// Safe as a directory name.
     pub name: String,
     pub desktop: DesktopOptions,
+    /// Run on the real desktop of the user (`desktop.mode: live`). Then `desktop` holds only
+    /// defaults, which are not used.
+    pub live: bool,
     /// The gap between the starts of two steps.
     pub every: Duration,
     pub repeat: Repeat,

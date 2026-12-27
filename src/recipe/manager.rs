@@ -503,7 +503,13 @@ async fn execute(
             tokio::select! {
                 biased;
                 () = run.cancel.cancelled() => Err(Error::Cancelled),
-                opened = registry.open(recipe.desktop.clone(), &run.cancel) => {
+                opened = async {
+                    if recipe.live {
+                        registry.open_live(&run.cancel).await
+                    } else {
+                        registry.open(recipe.desktop.clone(), &run.cancel).await
+                    }
+                } => {
                     opened.map(|o| o.id)
                 }
             }
@@ -554,7 +560,29 @@ async fn execute(
         run: run.clone(),
         other: observer,
     };
-    let outcome = runner::run(
+    // A live desktop that ends by itself (the user pressed stop, or locked the screen) stops
+    // the run at once, also while it only waits. An isolated desktop that dies fails the
+    // step that was running, which is the older and more exact report.
+    let ended = Arc::new(Mutex::new(None::<Error>));
+    let watch = recipe.live;
+    let watcher = tokio::spawn({
+        let (registry, id) = (registry.clone(), desktop_id.clone());
+        let (cancel, ended) = (run.cancel.clone(), ended.clone());
+        async move {
+            if !watch {
+                return;
+            }
+            let Ok(lease) = registry.lease(&id).await else {
+                return;
+            };
+            if let Some(error) = lease.ended().await {
+                drop(lease);
+                *ended.lock().expect("ended lock") = Some(error);
+                cancel.cancel();
+            }
+        }
+    });
+    let mut outcome = runner::run(
         &recipe,
         &SystemClock::new(),
         &mut exec,
@@ -563,6 +591,13 @@ async fn execute(
         &redactor,
     )
     .await;
+    watcher.abort();
+    if let Some(error) = ended.lock().expect("ended lock").take()
+        && outcome.status == RunStatus::Cancelled
+    {
+        outcome.status = RunStatus::Error;
+        outcome.error = Some(redactor.step_error(&error));
+    }
 
     // The desktop that the run opened goes on every path. One that died is closed as well.
     if opened_here {

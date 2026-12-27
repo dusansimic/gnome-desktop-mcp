@@ -40,7 +40,7 @@ pub fn options_with_layouts(layouts: &[&str]) -> DesktopOptions {
 fn check_machine() {
     static RESULT: OnceLock<Result<(), String>> = OnceLock::new();
     let result = RESULT.get_or_init(|| {
-        let report = doctor::run(&SystemProbe);
+        let report = doctor::run(&SystemProbe::without_session());
         if report.ok() {
             Ok(())
         } else {
@@ -348,6 +348,9 @@ pub struct Fixture {
     /// Widget bounds, relative to the window: `[x, y, width, height]`.
     bounds: Value,
     pub window: Window,
+    /// How many desktop units one unit of the app is. 1 everywhere, except in the physical
+    /// layout mode on a scaled monitor, where the window frame is that many times bigger.
+    stage_factor: f64,
     /// The process of the app, which the test started.
     pub pid: u32,
 }
@@ -381,6 +384,7 @@ impl Fixture {
             log,
             bounds: Value::Null,
             window: placeholder_window(),
+            stage_factor: 1.0,
             pid: launched.pid,
         };
         // The window is placed and resized after it appears, so wait until neither the
@@ -399,6 +403,8 @@ impl Fixture {
                 .expect("list windows")
                 .into_iter()
                 .find(|w| w.title == FIXTURE_TITLE);
+            // A window that is not shown yet has an empty frame; do not settle on that.
+            let window = window.filter(|w| w.frame[2] > 0 && w.frame[3] > 0);
             if let (Some(layout), Some(window)) = (layout, window) {
                 let state = (layout.clone(), window.frame);
                 if last.as_ref() != Some(&state) {
@@ -406,6 +412,17 @@ impl Fixture {
                     stable_since = Instant::now();
                 }
                 if stable_since.elapsed() >= SETTLE {
+                    let app_width = fixture
+                        .events_of("layout")
+                        .pop()
+                        .and_then(|e| e["size"][0].as_f64())
+                        .filter(|w| *w > 0.0);
+                    if let Some(app_width) = app_width {
+                        let ratio = f64::from(window.frame[2]) / app_width;
+                        if ratio > 1.5 {
+                            fixture.stage_factor = ratio.round();
+                        }
+                    }
                     fixture.bounds = layout;
                     fixture.window = window;
                     break;
@@ -486,9 +503,10 @@ impl Fixture {
             b[i].as_f64()
                 .unwrap_or_else(|| panic!("no bounds for {widget}"))
         };
+        let f = self.stage_factor;
         (
-            f64::from(self.window.frame[0]) + v(0) + v(2) / 2.0,
-            f64::from(self.window.frame[1]) + v(1) + v(3) / 2.0,
+            f64::from(self.window.frame[0]) + (v(0) + v(2) / 2.0) * f,
+            f64::from(self.window.frame[1]) + (v(1) + v(3) / 2.0) * f,
         )
     }
 
@@ -499,9 +517,10 @@ impl Fixture {
             b[i].as_f64()
                 .unwrap_or_else(|| panic!("no bounds for {widget}"))
         };
-        let x = f64::from(self.window.frame[0]) + v(0);
-        let y = f64::from(self.window.frame[1]) + v(1);
-        let (right, bottom) = (x + v(2), y + v(3));
+        let f = self.stage_factor;
+        let x = f64::from(self.window.frame[0]) + v(0) * f;
+        let y = f64::from(self.window.frame[1]) + v(1) * f;
+        let (right, bottom) = (x + v(2) * f, y + v(3) * f);
         let (x, y) = (x.ceil() as i32, y.ceil() as i32);
         Rect::new(x, y, right.floor() as i32 - x, bottom.floor() as i32 - y)
     }

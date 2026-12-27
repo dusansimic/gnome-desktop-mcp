@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use super::Server;
-use crate::desktop::Registry;
+use crate::desktop::{LivePolicy, Registry};
 
 /// Logs go to stderr: stdout carries only MCP messages. `RUST_LOG` sets the filter, for
 /// example `RUST_LOG=gnome_desktop_mcp=debug`. The default is quiet.
@@ -49,23 +49,29 @@ impl Signals {
 }
 
 /// Serves MCP on stdio. Returns when stdin is closed or after SIGTERM or SIGINT, with all
-/// desktops closed.
-pub fn run() -> std::io::Result<()> {
+/// desktops closed. `allow_live` lets the agent act on the real desktop of the user: the
+/// flag `--allow-live`, which only the user can add.
+pub fn run(allow_live: bool) -> std::io::Result<()> {
     init_logging();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let outcome = runtime.block_on(serve());
+    let outcome = runtime.block_on(serve(allow_live));
     // Everything is cleaned up. A read of stdin that is still pending cannot be cancelled
     // when stdin is not a pipe, and must not keep the process alive.
     runtime.shutdown_timeout(Duration::from_secs(2));
     outcome
 }
 
-async fn serve() -> std::io::Result<()> {
+async fn serve(allow_live: bool) -> std::io::Result<()> {
     // Before anything starts: a signal during a slow desktop_open must still clean up.
     let mut signals = Signals::new()?;
-    let registry = Arc::new(Registry::new());
+    let policy = if allow_live {
+        LivePolicy::FromEnvironment
+    } else {
+        LivePolicy::Forbidden
+    };
+    let registry = Arc::new(Registry::new().with_live(policy));
     let server = Server::new(registry.clone());
     let runs = server.runs().clone();
     let outcome = connect(server, &mut signals).await;

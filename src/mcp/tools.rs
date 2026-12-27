@@ -120,7 +120,7 @@ pub fn all() -> Vec<ToolDef> {
     vec![
         tool(
             "desktop_open",
-            "Open a private headless GNOME desktop and return its desktop_id. It closes when this server exits; at most 4 can be open. It is NOT a sandbox: apps run as your user and can read your files.",
+            "Open a GNOME desktop and return its desktop_id. Mode isolated (default): a private headless desktop, closed when this server exits, at most 4; NOT a sandbox, apps run as your user. Mode live: you act on the user's REAL desktop with everything on it; the user must have started this server with --allow-live.",
             H::changes(false, false, false),
             handlers::desktop_open,
         ),
@@ -386,6 +386,8 @@ mod tests {
         assert!(shot.description.contains("untrusted"));
         let open = tools.iter().find(|t| t.name == "desktop_open").unwrap();
         assert!(open.description.contains("NOT a sandbox"));
+        assert!(open.description.contains("REAL desktop"));
+        assert!(open.description.contains("--allow-live"));
         let find = tools.iter().find(|t| t.name == "ui_find").unwrap();
         assert!(find.description.contains("untrusted"));
     }

@@ -266,13 +266,27 @@ pub fn bus_config(dirs: &Dirs) -> String {
     )
 }
 
-/// dconf keyfile with only the keys the desktop needs.
-pub fn keyfile(layouts: &[String], notifications: bool) -> String {
+/// The variable that makes an isolated Shell load the helper extension although its
+/// `shell-version` does not list the version of the Shell. Only the weekly test of newer
+/// GNOME releases sets it. It has no counterpart in the tools or the CLI, and it is read
+/// only when an isolated desktop is written, so it cannot reach the extension of a real
+/// session.
+pub const SKIP_VERSION_CHECK_VAR: &str = "GDM_TEST_SKIP_EXTENSION_VERSION_CHECK";
+
+/// dconf keyfile with only the keys the desktop needs. `skip_version_check` is for tests of
+/// newer GNOME releases, see [`SKIP_VERSION_CHECK_VAR`].
+pub fn keyfile(layouts: &[String], notifications: bool, skip_version_check: bool) -> String {
     let sources: Vec<String> = layouts.iter().map(|l| format!("('xkb', '{l}')")).collect();
+    let version_check = if skip_version_check {
+        "disable-extension-version-validation=true\n"
+    } else {
+        ""
+    };
     format!(
         "[org/gnome/shell]\n\
          enabled-extensions=['{EXTENSION_UUID}']\n\
          welcome-dialog-last-shown-version='999'\n\
+         {version_check}\
          \n\
          [org/gnome/desktop/interface]\n\
          toolkit-accessibility=true\n\
@@ -453,17 +467,31 @@ mod tests {
 
     #[test]
     fn keyfile_enables_the_extension_and_sets_layouts() {
-        let text = keyfile(&["rs".into(), "us".into()], false);
+        let text = keyfile(&["rs".into(), "us".into()], false, false);
         assert!(text.contains("enabled-extensions=['gnome-desktop-mcp@dusansimic.dev']"));
         assert!(text.contains("sources=[('xkb', 'rs'), ('xkb', 'us')]"));
         assert!(text.contains("enable-hot-corners=false"));
         // A blinking text cursor would keep the screen from ever being still.
         assert!(text.contains("cursor-blink=false"));
         assert!(text.contains("show-banners=false"));
-        assert!(keyfile(&["us".into()], true).contains("show-banners=true"));
+        assert!(keyfile(&["us".into()], true, false).contains("show-banners=true"));
+        assert!(!text.contains("version-validation"));
         assert!(
             text.lines().filter(|l| l.contains('=')).count() <= 10,
             "trimmed"
+        );
+    }
+
+    #[test]
+    fn the_version_check_is_off_only_when_asked() {
+        let off = keyfile(&["us".into()], false, true);
+        assert!(off.contains("[org/gnome/shell]\n"));
+        assert!(off.contains("disable-extension-version-validation=true\n"));
+        // It belongs to the Shell group, before the next one starts.
+        let shell = off.split("\n\n").next().unwrap();
+        assert!(
+            shell.contains("disable-extension-version-validation"),
+            "{off}"
         );
     }
 

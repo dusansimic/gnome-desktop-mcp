@@ -1,16 +1,19 @@
 //! A desktop the agent can drive. [`Desktop::open_isolated`] starts a private headless
-//! GNOME Shell; everything after connecting works on any session bus.
+//! GNOME Shell. [`Desktop::open_live`] attaches to the session of the user instead.
+//! Everything after connecting works on any session bus.
 
 mod apps;
 mod catch_up;
 mod config;
 mod elements;
 mod isolated;
+mod live;
+mod procs;
 pub mod registry;
 pub mod wait;
 mod watchdog;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -22,11 +25,13 @@ pub use config::{DesktopOptions, check_env};
 pub use elements::{Aimed, Clicked, Spot};
 use isolated::Isolated;
 pub(crate) use isolated::{random_id, random_token};
-pub use registry::{Closable, Lease, Opened, Registry};
+use live::Live;
+pub use live::{LiveTarget, session_bus_address};
+pub use registry::{Closable, Lease, LivePolicy, Opened, Registry};
 pub use wait::{Condition, Waited};
 
 use crate::error::{CALL_TIMEOUT, Error, Result, within};
-use crate::input::Input;
+use crate::input::{ClipboardPolicy, Input, WarmUp};
 use crate::mutter::{Monitor, MonitorStream, MutterSession};
 use crate::shell::{ShellClient, Window, window_at};
 use crate::ui::Ui;
@@ -88,6 +93,9 @@ pub struct Status {
     pub windows: Vec<Window>,
     pub pointer: (i32, i32),
     pub recordings: Vec<RecordingInfo>,
+    /// Why the monitors are not those the desktop was opened with, if they changed. Input
+    /// and screenshots fail with `monitors_changed` until the desktop is opened again.
+    pub monitors_changed: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,21 +106,36 @@ pub struct PointerInfo {
     pub window: Option<Window>,
 }
 
+/// What a desktop runs on. It decides how programs are started and what closing removes.
+enum Backend {
+    /// Our own Shell, with its own buses and files. Closing removes all of it.
+    Isolated(Isolated),
+    /// The session of the user. Closing releases what we hold and nothing else.
+    Live(Live),
+}
+
 pub struct Desktop {
     // Declared in the order they must go: the session first, the processes last.
     capture: Capture,
     input: Input,
     ui: Ui,
     conn: Connection,
-    isolated: Isolated,
+    backend: Backend,
 }
+
+/// A live desktop gets no warm-up. The first key events after a start are lost only when
+/// the Shell has no keyboard at all, which is the case of a headless Shell that nothing has
+/// typed into. A real session has a keyboard, and a key press for a warm-up could reach
+/// the programs of the user. Measured on a Shell that already had a virtual keyboard: 10 of
+/// 10 runs typed 184 characters whole without any warm-up.
+const LIVE_WARM_UP: WarmUp = WarmUp::None;
 
 impl Desktop {
     /// Starts a private headless desktop. At most four can be open per process.
     /// If this fails, nothing is left behind.
     pub async fn open_isolated(options: DesktopOptions) -> Result<Self> {
         let (isolated, conn) = Isolated::start(&options).await?;
-        match connect(&conn).await {
+        match connect(&conn, Mode::Isolated).await {
             Ok((input, capture)) => {
                 let token = random_token()?;
                 let ui = Ui::new(conn.clone(), input.shell().clone(), token);
@@ -121,10 +144,81 @@ impl Desktop {
                     input,
                     ui,
                     conn,
-                    isolated,
+                    backend: Backend::Isolated(isolated),
                 })
             }
             Err(e) => Err(isolated.startup_error(e)),
+        }
+    }
+
+    /// Attaches to the desktop of the user. It checks first (read-only) that the screen is
+    /// not locked and that the helper extension runs. If this fails, nothing is changed.
+    /// At most one live desktop can be open per session.
+    pub async fn open_live(target: LiveTarget) -> Result<Self> {
+        let (live, conn) = Live::attach(target).await?;
+        let (input, capture) = match connect(&conn, Mode::Live).await {
+            Ok(connected) => connected,
+            // The session ended while it opened. The lock screen is the usual reason.
+            Err(Error::SessionEnded) => {
+                return Err(match crate::shell::screen_locked(&conn).await {
+                    Ok(true) => Error::DesktopLocked,
+                    _ => Error::SessionEnded,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let token = random_token()?;
+        let ui = Ui::new(conn.clone(), input.shell().clone(), token);
+        Ok(Self {
+            capture,
+            input,
+            ui,
+            conn,
+            backend: Backend::Live(live),
+        })
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self.backend, Backend::Live(_))
+    }
+
+    /// Whether the session has accessibility on, which finding elements needs. Isolated
+    /// desktops always have it. A live desktop is never changed: if it is off, this fails
+    /// with `accessibility_off`, and screenshots and input still work.
+    pub async fn ensure_accessibility(&self) -> Result<()> {
+        if !self.is_live() {
+            return Ok(());
+        }
+        if crate::shell::accessibility_enabled(&self.conn).await? {
+            Ok(())
+        } else {
+            Err(Error::AccessibilityOff(
+                "the session has toolkit accessibility switched off".into(),
+            ))
+        }
+    }
+
+    /// Tells why a call failed on a live desktop, when the reason is the lock screen.
+    /// Otherwise gives the error back. Only reads state.
+    pub async fn explain(&self, error: Error) -> Error {
+        if !self.is_live() || !may_be_refusal(&error) {
+            return error;
+        }
+        match crate::shell::screen_locked(&self.conn).await {
+            Ok(true) => Error::DesktopLocked,
+            _ => error,
+        }
+    }
+
+    /// The error for a call on a desktop that has ended. For a live desktop it says that
+    /// GNOME ended the session, or that the screen is locked.
+    pub async fn closed_error(&self) -> Error {
+        if !self.is_live() {
+            return Error::DesktopClosed;
+        }
+        match crate::shell::screen_locked(&self.conn).await {
+            Ok(true) => Error::DesktopLocked,
+            _ => Error::SessionEnded,
         }
     }
 
@@ -199,6 +293,7 @@ impl Desktop {
             windows,
             pointer,
             recordings: self.recordings().await,
+            monitors_changed: self.input.session().layout_change(),
         })
     }
 
@@ -229,7 +324,7 @@ impl Desktop {
         let (command, entry_cwd) = match target {
             AppTarget::Command(command) => (command.clone(), None),
             AppTarget::Id(id) => {
-                let entry = apps::find(id, &self.isolated.data_dirs())?;
+                let entry = apps::find(id, &self.data_dirs())?;
                 (entry.command()?, entry.path.filter(|p| p.is_dir()))
             }
         };
@@ -238,10 +333,7 @@ impl Desktop {
         let pid = i32::try_from(launched.pid).unwrap_or(i32::MAX);
         let deadline = Instant::now() + APP_WINDOW_WAIT;
         loop {
-            let state = self
-                .isolated
-                .app_state(launched.pid)
-                .unwrap_or(AppState::Running);
+            let state = self.app_state(launched.pid).unwrap_or(AppState::Running);
             let windows = self.windows().await?;
             let ended = matches!(state, AppState::Exited { .. });
             let window = apps::pick_new_window(
@@ -272,40 +364,85 @@ impl Desktop {
         cwd: Option<&Path>,
         env: &[(String, String)],
     ) -> Result<Launched> {
-        self.isolated.launch(command, cwd, env)
+        match &self.backend {
+            Backend::Isolated(isolated) => isolated.launch(command, cwd, env),
+            Backend::Live(live) => live.launch(command, cwd, env),
+        }
     }
 
-    /// Where the logs of the Shell, the buses and launched apps are.
+    fn app_state(&self, pid: u32) -> Option<AppState> {
+        match &self.backend {
+            Backend::Isolated(isolated) => isolated.app_state(pid),
+            Backend::Live(live) => live.app_state(pid),
+        }
+    }
+
+    fn data_dirs(&self) -> Vec<PathBuf> {
+        match &self.backend {
+            Backend::Isolated(isolated) => isolated.data_dirs(),
+            Backend::Live(live) => live.data_dirs(),
+        }
+    }
+
+    /// The environment of the programs on this desktop.
+    pub fn app_env(&self) -> BTreeMap<String, String> {
+        match &self.backend {
+            Backend::Isolated(isolated) => isolated.app_env(),
+            Backend::Live(live) => live.app_env(),
+        }
+    }
+
+    /// Where the logs of launched apps are, and for an isolated desktop those of the Shell
+    /// and the buses too.
     pub fn log_dir(&self) -> PathBuf {
-        self.isolated.dirs().logs()
+        match &self.backend {
+            Backend::Isolated(isolated) => isolated.dirs().logs(),
+            Backend::Live(live) => live.logs().to_owned(),
+        }
     }
 
     pub fn runtime_dir(&self) -> &Path {
-        &self.isolated.dirs().runtime
+        match &self.backend {
+            Backend::Isolated(isolated) => &isolated.dirs().runtime,
+            Backend::Live(live) => live.runtime_dir(),
+        }
     }
 
+    /// The folder that belongs to the desktop. A live desktop has none of its own: this is
+    /// where its logs are.
     pub fn base_dir(&self) -> &Path {
-        &self.isolated.dirs().base
+        match &self.backend {
+            Backend::Isolated(isolated) => &isolated.dirs().base,
+            Backend::Live(live) => live.logs(),
+        }
     }
 
-    /// The address of the private session bus.
+    /// The address of the session bus.
     pub fn bus_address(&self) -> String {
-        self.isolated.dirs().bus_address()
+        match &self.backend {
+            Backend::Isolated(isolated) => isolated.dirs().bus_address(),
+            Backend::Live(live) => live.target().bus_address().to_owned(),
+        }
     }
 
+    /// The process of the Shell, if we started it.
     pub fn shell_pid(&self) -> Option<u32> {
-        self.isolated.shell_pid()
+        match &self.backend {
+            Backend::Isolated(isolated) => isolated.shell_pid(),
+            Backend::Live(_) => None,
+        }
     }
 
-    /// Finishes the recordings, releases input, ends the session and removes the desktop's
-    /// processes and files. Tells which recordings were not collected.
+    /// Finishes the recordings, releases input and ends the session. An isolated desktop
+    /// also loses its processes and files; a live one keeps its session, windows, applications
+    /// and clipboard as they are. Tells which recordings were not collected.
     pub async fn close(self) -> CloseReport {
         let Desktop {
             capture,
             input,
             ui,
             conn,
-            mut isolated,
+            backend,
         } = self;
         // Its connection to the accessibility bus must be gone before the bus is.
         drop(ui);
@@ -316,18 +453,97 @@ impl Desktop {
             Ok::<_, crate::error::Error>(())
         })
         .await;
-        // Teardown waits for processes, so keep it off the async threads.
-        let _ = tokio::task::spawn_blocking(move || isolated.teardown()).await;
+        match backend {
+            Backend::Isolated(mut isolated) => {
+                // Teardown waits for processes, so keep it off the async threads.
+                let _ = tokio::task::spawn_blocking(move || isolated.teardown()).await;
+            }
+            // Dropping frees the slot. Applications that were started go on.
+            Backend::Live(live) => drop(live),
+        }
         CloseReport { recordings }
     }
 }
 
-async fn connect(conn: &Connection) -> Result<(Input, Capture)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Isolated,
+    Live,
+}
+
+/// Errors that a refusal of Mutter can look like, as opposed to a mistake of the caller.
+fn may_be_refusal(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Dbus(_)
+            | Error::DbusFdo(_)
+            | Error::Extension(_)
+            | Error::Clipboard(_)
+            | Error::Capture(_)
+            | Error::Timeout { .. }
+    )
+}
+
+async fn connect(conn: &Connection, mode: Mode) -> Result<(Input, Capture)> {
     let shell = ShellClient::new(conn).await?;
     let session = MutterSession::new(conn).await?;
-    shell.hide_overview().await?;
-    let input = Input::new(session, shell);
-    input.warm_up().await?;
-    let capture = Capture::start(conn, input.session()).await?;
-    Ok((input, capture))
+    match mode {
+        Mode::Isolated => shell.hide_overview().await?,
+        // The user may be looking at the overview on purpose; only a showing one is in the
+        // way of the windows we want to see.
+        Mode::Live => {
+            if crate::shell::overview_active(conn).await? {
+                shell.hide_overview().await?;
+            }
+        }
+    }
+    let (policy, warm_up) = match mode {
+        Mode::Isolated => (ClipboardPolicy::Replace, WarmUp::ShiftTap),
+        Mode::Live => (ClipboardPolicy::Keep, LIVE_WARM_UP),
+    };
+    let input = Input::new(session, shell, policy);
+    let start = async {
+        input.warm_up(warm_up).await?;
+        Capture::start(conn, input.session()).await
+    };
+    if mode == Mode::Isolated {
+        let capture = start.await?;
+        return Ok((input, capture));
+    }
+    // GNOME can end a live session while we open it (the user pressed stop, or locked the
+    // screen). The stream is then gone: the capture may fail with an error that names no
+    // cause, or wait for a stream that never comes. So the end of the session wins.
+    let started = tokio::select! {
+        started = start => started,
+        () = input.session().wait_closed() => Err(Error::SessionEnded),
+    };
+    match started {
+        Ok(capture) => Ok((input, capture)),
+        Err(_) if ended_while_opening(input.session()).await => Err(Error::SessionEnded),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether Mutter ended the session, allowing it a moment to say so.
+async fn ended_while_opening(session: &crate::mutter::MutterSession) -> bool {
+    tokio::time::timeout(Duration::from_millis(500), session.wait_closed())
+        .await
+        .is_ok()
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn only_errors_that_a_lock_can_cause_are_looked_at() {
+        assert!(may_be_refusal(&Error::Timeout {
+            what: "x".into(),
+            seconds: 1.0
+        }));
+        assert!(may_be_refusal(&Error::Capture("x".into())));
+        assert!(!may_be_refusal(&Error::InvalidArgument("x".into())));
+        assert!(!may_be_refusal(&Error::OutOfBounds { x: 1.0, y: 2.0 }));
+        assert!(!may_be_refusal(&Error::LiveNotAllowed));
+    }
 }

@@ -165,6 +165,7 @@ pub(crate) struct Recorder {
     conn: Connection,
     monitors: Vec<Monitor>,
     closed: watch::Receiver<bool>,
+    layout: watch::Receiver<Option<String>>,
     /// Held while a recording starts, so two starts cannot both take the same monitor.
     entries: Entries,
 }
@@ -184,11 +185,13 @@ impl Recorder {
         conn: Connection,
         monitors: Vec<Monitor>,
         closed: watch::Receiver<bool>,
+        layout: watch::Receiver<Option<String>>,
     ) -> Self {
         Self {
             conn,
             monitors,
             closed,
+            layout,
             entries: Arc::default(),
         }
     }
@@ -197,6 +200,9 @@ impl Recorder {
         validate(&options)?;
         if *self.closed.borrow() {
             return Err(Error::DesktopClosed);
+        }
+        if let Some(reason) = self.layout.borrow().clone() {
+            return Err(Error::MonitorsChanged(reason));
         }
         let monitor = match options.monitor {
             Some(i) if i < self.monitors.len() => i,

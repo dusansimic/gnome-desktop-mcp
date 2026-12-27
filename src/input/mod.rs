@@ -19,6 +19,7 @@ use crate::mutter::display_config::monitor_at;
 use crate::mutter::{MonitorStream, MutterSession};
 use crate::shell::ShellClient;
 use clipboard::Clipboard;
+pub use clipboard::Policy as ClipboardPolicy;
 pub use keyboard::{Chord, Modifier, parse_chord};
 use keyboard::{Key, KeyEvent, press_events, resolve};
 use layout::Layout;
@@ -35,7 +36,8 @@ const POINTER_READBACK: Duration = Duration::from_millis(250);
 const POINTER_POLL: Duration = Duration::from_millis(5);
 const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
 /// After the application has read the pasted text it still has to insert it. Replacing the
-/// selection before that makes GTK drop the paste.
+/// selection before that makes GTK drop the paste. (Mutter's own copy of the text does not
+/// count as the application: see [`clipboard::Clipboard::settle`].)
 const PASTE_SETTLE: Duration = Duration::from_millis(150);
 /// `NotifyPointerAxis` flags: the source is a finger; and the end of the scroll.
 const AXIS_FINGER: u32 = 4;
@@ -67,19 +69,43 @@ pub enum Scroll {
 
 /// Decides how to type `text`. Pure, so the choice is tested without a desktop.
 pub fn choose_method(layout: &Layout, text: &str, requested: TypeMethod) -> Result<TypeMethod> {
+    choose_method_with(layout, text, requested, ClipboardPolicy::Replace)
+}
+
+/// Like [`choose_method`]. When the clipboard is the user's ([`ClipboardPolicy::Keep`]),
+/// `Auto` never pastes: a paste takes the clipboard for a moment, and the agent must ask
+/// for that by name.
+pub fn choose_method_with(
+    layout: &Layout,
+    text: &str,
+    requested: TypeMethod,
+    policy: ClipboardPolicy,
+) -> Result<TypeMethod> {
     let missing = layout.missing(text);
+    let unavailable = |c: char| Error::KeyUnavailable {
+        key: format!("{c:?}"),
+        layout: layout.id().to_owned(),
+    };
     match requested {
         TypeMethod::Auto if missing.is_empty() => Ok(TypeMethod::Keys),
+        TypeMethod::Auto if policy == ClipboardPolicy::Keep => Err(unavailable(missing[0])),
         TypeMethod::Auto => Ok(TypeMethod::Paste),
         TypeMethod::Paste => Ok(TypeMethod::Paste),
         TypeMethod::Keys => match missing.first() {
             None => Ok(TypeMethod::Keys),
-            Some(c) => Err(Error::KeyUnavailable {
-                key: format!("{c:?}"),
-                layout: layout.id().to_owned(),
-            }),
+            Some(c) => Err(unavailable(*c)),
         },
     }
+}
+
+/// What to do after a session starts, so that the first typed characters are not lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmUp {
+    /// Tap Shift, then wait. Measured on an isolated desktop: this is what works.
+    ShiftTap,
+    /// Send nothing. For a desktop that has a keyboard already, where a key press would
+    /// reach the programs of the user.
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,10 +194,11 @@ pub struct Input {
 }
 
 impl Input {
-    pub fn new(session: MutterSession, shell: ShellClient) -> Self {
+    pub fn new(session: MutterSession, shell: ShellClient, clipboard: ClipboardPolicy) -> Self {
         let inner = Inner {
             session,
             shell,
+            clipboard,
             layouts: Mutex::new(HashMap::new()),
             state: AsyncMutex::new(State::default()),
             shutdown: CancellationToken::new(),
@@ -212,8 +239,8 @@ impl Input {
     }
 
     /// Run once after the session starts, before any typing.
-    pub async fn warm_up(&self) -> Result<()> {
-        self.run(|inner, cancel| async move { inner.warm_up(&cancel).await })
+    pub async fn warm_up(&self, how: WarmUp) -> Result<()> {
+        self.run(move |inner, cancel| async move { inner.warm_up(how, &cancel).await })
             .await
     }
 
@@ -294,6 +321,7 @@ impl Input {
 struct Inner {
     session: MutterSession,
     shell: ShellClient,
+    clipboard: ClipboardPolicy,
     layouts: Mutex<HashMap<String, Arc<Layout>>>,
     /// One input operation at a time, so two callers never interleave keys.
     state: AsyncMutex<State>,
@@ -310,11 +338,16 @@ impl Inner {
     }
 
     /// Run once after the session starts, before any typing.
-    async fn warm_up(&self, cancel: &Cancel) -> Result<()> {
+    async fn warm_up(&self, how: WarmUp, cancel: &Cancel) -> Result<()> {
         let mut st = self.lock(cancel).await?;
         let result = async {
-            let shift = Key::Keysym(Modifier::Shift.keysym());
-            self.send_events(&mut st, &press_events(&[], shift)).await?;
+            match how {
+                WarmUp::ShiftTap => {
+                    let shift = Key::Keysym(Modifier::Shift.keysym());
+                    self.send_events(&mut st, &press_events(&[], shift)).await?;
+                }
+                WarmUp::None => return Ok(()),
+            }
             cancel.sleep(WARM_UP_DELAY).await
         }
         .await;
@@ -450,7 +483,7 @@ impl Inner {
         let mut st = self.lock(cancel).await?;
         let result = async {
             let layout = self.active_layout().await?;
-            let method = choose_method(&layout, text, options.method)?;
+            let method = choose_method_with(&layout, text, options.method, self.clipboard)?;
             match method {
                 TypeMethod::Paste => self.paste(&mut st, text, options.terminal, cancel).await?,
                 _ => self.type_keys(&mut st, &layout, text, cancel).await?,
@@ -582,11 +615,15 @@ impl Inner {
         let mut clipboard = st.clipboard.take().expect("just enabled");
         let outcome = async {
             cancel.check()?;
-            let old = clipboard.read_text(&self.session).await?;
+            let old = clipboard.save(&self.session, self.clipboard).await?;
             // From here on the clipboard is ours, so the old text must go back.
-            let since = clipboard.offer(&self.session, text).await?;
+            let offered = clipboard.offer(&self.session, text).await?;
             let mut pressed = false;
             let pasted = async {
+                // Mutter's clipboard manager asks for the text as soon as it is offered.
+                // That is not the application, so wait for it, and count the requests
+                // that come after the key.
+                let since = cancel.race(clipboard.settle(offered)).await?;
                 cancel.check()?;
                 pressed = true;
                 self.press_chord(st, &chord).await?;

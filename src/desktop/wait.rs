@@ -117,6 +117,14 @@ impl Desktop {
     /// Waits for `condition`, at most `timeout`. Dropping the future stops the wait.
     pub async fn wait_for(&self, condition: &Condition, timeout: Duration) -> Result<Waited> {
         condition.validate(timeout)?;
+        if matches!(
+            condition,
+            Condition::ElementAppears(_)
+                | Condition::ElementGone(_)
+                | Condition::ElementText { .. }
+        ) {
+            self.ensure_accessibility().await?;
+        }
         let started = Instant::now();
         let mut element = None;
         let (matched, window) = match condition {

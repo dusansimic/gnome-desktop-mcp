@@ -11,6 +11,25 @@ pub enum Error {
     StartupFailed(String),
     #[error("the desktop is closed")]
     DesktopClosed,
+    /// GNOME ended the remote control session: the user pressed the stop button in the
+    /// top bar, or the screen was locked. Only used for a live desktop.
+    #[error(
+        "GNOME ended the remote control session (the user pressed the stop button in the top bar, or the screen was locked)"
+    )]
+    SessionEnded,
+    /// The lock screen is active, and GNOME does not allow remote control behind it.
+    #[error("the screen is locked, and GNOME does not allow remote control while it is")]
+    DesktopLocked,
+    /// A live desktop was asked for, but the server does not have `--allow-live`.
+    #[error("live mode is not allowed: this server was started without --allow-live")]
+    LiveNotAllowed,
+    #[error("a live desktop is already open on this session")]
+    LiveAlreadyOpen,
+    /// A monitor was added, removed or changed after the desktop was opened.
+    #[error("the monitors changed after the desktop was opened: {0}")]
+    MonitorsChanged(String),
+    #[error("accessibility is off on this desktop: {0}")]
+    AccessibilityOff(String),
     #[error("there is no desktop {0:?}")]
     UnknownDesktop(String),
     /// The caller gave up (its future was dropped) or the desktop is closing.
@@ -35,6 +54,10 @@ pub enum Error {
     KeyUnavailable { key: String, layout: String },
     #[error("the clipboard failed: {0}")]
     Clipboard(String),
+    /// The clipboard holds something that a paste would destroy and that cannot be saved
+    /// whole, so the paste was not done.
+    #[error("the paste was not done, because it would destroy the clipboard: {0}")]
+    ClipboardWouldBeLost(String),
     #[error("capture failed: {0}")]
     Capture(String),
     #[error("there is no screenshot {0}; only the most recent ones are remembered")]
@@ -116,7 +139,12 @@ impl Error {
     pub fn code(&self) -> &'static str {
         match self {
             Self::StartupFailed(_) => "startup_failed",
-            Self::DesktopClosed => "desktop_closed",
+            Self::DesktopClosed | Self::SessionEnded => "desktop_closed",
+            Self::DesktopLocked => "desktop_locked",
+            Self::LiveNotAllowed => "live_not_allowed",
+            Self::LiveAlreadyOpen => "live_already_open",
+            Self::MonitorsChanged(_) => "monitors_changed",
+            Self::AccessibilityOff(_) => "accessibility_off",
             Self::UnknownDesktop(_) => "unknown_desktop",
             Self::Cancelled => "cancelled",
             Self::TooManyDesktops(_) => "too_many_desktops",
@@ -126,6 +154,7 @@ impl Error {
             Self::InvalidKey { .. } => "invalid_key",
             Self::KeyUnavailable { .. } => "key_unavailable",
             Self::Clipboard(_) => "clipboard_failed",
+            Self::ClipboardWouldBeLost(_) => "clipboard_would_be_lost",
             Self::Capture(_) => "capture_failed",
             Self::UnknownShot(_) => "unknown_shot",
             Self::WindowNotFound(_) => "window_not_found",
@@ -160,6 +189,12 @@ pub(crate) fn examples() -> Vec<(Error, &'static str)> {
     vec![
         (Error::StartupFailed("x".into()), "startup_failed"),
         (Error::DesktopClosed, "desktop_closed"),
+        (Error::SessionEnded, "desktop_closed"),
+        (Error::DesktopLocked, "desktop_locked"),
+        (Error::LiveNotAllowed, "live_not_allowed"),
+        (Error::LiveAlreadyOpen, "live_already_open"),
+        (Error::MonitorsChanged("x".into()), "monitors_changed"),
+        (Error::AccessibilityOff("x".into()), "accessibility_off"),
         (Error::UnknownDesktop("x".into()), "unknown_desktop"),
         (Error::Cancelled, "cancelled"),
         (Error::AppNotFound("x".into()), "app_not_found"),
@@ -183,6 +218,10 @@ pub(crate) fn examples() -> Vec<(Error, &'static str)> {
             "key_unavailable",
         ),
         (Error::Clipboard("x".into()), "clipboard_failed"),
+        (
+            Error::ClipboardWouldBeLost("x".into()),
+            "clipboard_would_be_lost",
+        ),
         (Error::RegionOutOfBounds("x".into()), "out_of_bounds"),
         (Error::Capture("x".into()), "capture_failed"),
         (Error::UnknownShot(3), "unknown_shot"),

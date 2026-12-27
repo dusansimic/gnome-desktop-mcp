@@ -164,17 +164,30 @@ impl Server {
 
     /// Starts the binary and, for the handshake flavor, shakes hands.
     pub fn start_with(flavor: Flavor, private: Option<&Private>) -> Self {
+        Self::start_configured(flavor, &["serve"], |command| {
+            if let Some(private) = private {
+                command
+                    .env("XDG_RUNTIME_DIR", private.runtime.path())
+                    .env("TMPDIR", private.temp.path());
+            }
+        })
+    }
+
+    /// Starts the binary with `args` after letting `configure` set up its environment. The
+    /// tests of live mode use it to give the server an environment that they built
+    /// themselves, with nothing of the environment of the test.
+    pub fn start_configured(
+        flavor: Flavor,
+        args: &[&str],
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_gnome-desktop-mcp"));
         command
-            .arg("serve")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(private) = private {
-            command
-                .env("XDG_RUNTIME_DIR", private.runtime.path())
-                .env("TMPDIR", private.temp.path());
-        }
+        configure(&mut command);
         let mut child = command.spawn().expect("start the server");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();

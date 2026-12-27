@@ -40,7 +40,7 @@ The program refuses unknown keys everywhere. It checks the whole file before it 
 | --- | --- |
 | `version` | Must be `1`. |
 | `name` | Name of the recipe. Safe as a folder name. No variables. |
-| `desktop` | `mode` (only `isolated`), `size` (`WIDTHxHEIGHT`), `scale`, `layouts`, `env`, `notifications`. Same as `desktop_open`. |
+| `desktop` | `mode` (`isolated` or `live`, see [Live recipes](#live-recipes)), `size` (`WIDTHxHEIGHT`), `scale`, `layouts`, `env`, `notifications`. Same as `desktop_open`. |
 | `vars` | Variables with default values. |
 | `every` | Default gap between the starts of two steps. |
 | `repeat` | `times` and `every`. `every` is the gap between the starts of two repeats. It is needed when `times` is more than 1. |
@@ -111,6 +111,27 @@ steps:
 `recipe_validate` and `gnome-desktop-mcp validate` show this plan. A step after a wait is shown relative to the end of the wait.
 
 A step with `at` must not be planned before the end of the step before it. This is a problem when the file is checked.
+
+## Live recipes
+
+`desktop: { mode: live }` makes a recipe act on your **real desktop**: the session that you are logged in to. Read the risks in the [README](../README.md#live-mode) first.
+
+```yaml
+version: 1
+name: live-note
+desktop: { mode: live }
+steps:
+  - move: { x: 400, y: 300 }
+  - click: {}
+```
+
+- Only the user can allow it. `gnome-desktop-mcp run` and `validate` need their own `--allow-live`. The recipe tools (`recipe_validate`, `recipe_run`) accept a live recipe only if the server started with `serve --allow-live`. Without the flag, the check reports a problem and nothing starts. An agent cannot add the flag.
+- A live recipe takes no `size`, `scale`, `layouts`, `env` or `notifications`. Those describe a new desktop, and the check reports them as problems.
+- The program cannot know your monitors when it checks the file, so it does not check that a point lies inside a monitor. A wrong point shows as an `out_of_bounds` error when the step runs. Points count from the top left corner of the whole layout, over all monitors.
+- The recipe lets go of the desktop at the end. It does not close your session or your apps. Apps that a `launch` step starts keep running.
+- If you press stop in the top bar, or lock the screen, the run ends at once. The result has status `error` and the error `desktop_closed` (or `desktop_locked`). A recipe never reconnects.
+- If you move a monitor or change a scale during a run, the next step that aims fails with `monitors_changed`.
+- Do not use the mouse or keyboard while a live recipe runs. Your input and the recipe share the same pointer.
 
 ## Failures and cancel
 

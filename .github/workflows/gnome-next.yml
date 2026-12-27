@@ -19,12 +19,19 @@ jobs:
       options: --shm-size=1g
     continue-on-error: true
     timeout-minutes: 30
-    env: { GDM_TEST_ARTIFACTS: test-artifacts }
+    env:
+      GDM_TEST_ARTIFACTS: test-artifacts
+      # A new GNOME may be newer than the extension metadata. Do not stop at that check, so the
+      # run shows what really breaks.
+      GDM_TEST_SKIP_EXTENSION_VERSION_CHECK: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: ci/setup.sh desktop
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: ci/with-services.sh just test-${{ matrix.suite }}
+      - run: ci/with-services.sh just test-${{ matrix.suite }} 2>&1 | tee test.log
+        shell: bash # with pipefail, which the default shell in a container lacks
+      - run: ci/annotate.sh test.log
+        if: failure()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:

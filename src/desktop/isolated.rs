@@ -8,9 +8,8 @@ use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -19,9 +18,10 @@ use zbus::fdo::DBusProxy;
 use zbus::names::BusName;
 
 use super::config::{
-    ALLOWED_SERVICES, DesktopOptions, Dirs, bus_config, check_env, child_env, keyfile,
-    monitors_xml, shell_args,
+    ALLOWED_SERVICES, DesktopOptions, Dirs, SKIP_VERSION_CHECK_VAR, bus_config, check_env,
+    child_env, keyfile, monitors_xml, shell_args,
 };
+use super::procs::Procs;
 use super::watchdog::{self, Watchdog};
 use super::{AppState, Launched, apps};
 use crate::doctor::{self, SystemProbe};
@@ -55,22 +55,13 @@ impl Drop for Slot {
     }
 }
 
-/// A program started with [`Isolated::launch`].
-struct App {
-    pid: u32,
-    child: Child,
-    /// Set once the program has ended. Kept, so its end can still be reported.
-    exit: Option<ExitStatus>,
-}
-
 /// The processes and directories of one isolated desktop. Dropping it cleans up.
 pub(super) struct Isolated {
     dirs: Dirs,
     env: BTreeMap<String, String>,
     wayland_display: String,
     children: Vec<(String, Child)>,
-    apps: Mutex<Vec<App>>,
-    app_count: AtomicU32,
+    procs: Procs,
     pgid: Option<i32>,
     watchdog: Option<Watchdog>,
     torn_down: bool,
@@ -105,8 +96,7 @@ impl Isolated {
             env,
             wayland_display,
             children: Vec::new(),
-            apps: Mutex::new(Vec::new()),
-            app_count: AtomicU32::new(0),
+            procs: Procs::default(),
             pgid: None,
             watchdog: Some(watchdog),
             torn_down: false,
@@ -148,8 +138,7 @@ impl Isolated {
                 cwd.display()
             )));
         }
-        let n = self.app_count.fetch_add(1, Ordering::SeqCst);
-        let log = self.dirs.logs().join(format!("app-{n}.log"));
+        let log = self.procs.next_log(&self.dirs.logs());
         let mut app_env = self.env.clone();
         app_env.insert("WAYLAND_DISPLAY".into(), self.wayland_display.clone());
         app_env.extend(env.iter().cloned());
@@ -160,28 +149,20 @@ impl Isolated {
         let child = cmd
             .spawn()
             .map_err(|e| Error::LaunchFailed(format!("start {program}: {e}")))?;
-        let pid = child.id();
-        self.apps.lock().expect("apps lock").push(App {
-            pid,
-            child,
-            exit: None,
-        });
+        let pid = self.procs.add(child);
         Ok(Launched { pid, log })
     }
 
     /// Whether a program started with [`Self::launch`] still runs.
     pub(super) fn app_state(&self, pid: u32) -> Option<AppState> {
-        let mut apps = self.apps.lock().expect("apps lock");
-        let app = apps.iter_mut().find(|a| a.pid == pid)?;
-        if app.exit.is_none() {
-            app.exit = app.child.try_wait().ok().flatten();
-        }
-        Some(match app.exit {
-            None => AppState::Running,
-            Some(status) => AppState::Exited {
-                code: status.code(),
-            },
-        })
+        self.procs.state(pid)
+    }
+
+    /// The environment of the programs on this desktop.
+    pub(super) fn app_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.env.clone();
+        env.insert("WAYLAND_DISPLAY".into(), self.wayland_display.clone());
+        env
     }
 
     /// Where the applications on this desktop find desktop files.
@@ -220,7 +201,7 @@ impl Isolated {
 
         // The launcher cannot be started by the private bus (permission denied), so start
         // it and the registry by hand.
-        let probe = SystemProbe;
+        let probe = SystemProbe::without_session();
         let find = |name: &str| {
             doctor::find_atspi(&probe, name)
                 .ok_or_else(|| Error::StartupFailed(format!("{name} not found")))
@@ -380,12 +361,11 @@ impl Isolated {
                 self.dirs.base.display()
             );
         }
-        let apps = self.apps.get_mut().expect("apps lock").iter_mut();
         reap(
             self.children
                 .iter_mut()
                 .map(|(_, c)| c)
-                .chain(apps.map(|a| &mut a.child)),
+                .chain(self.procs.children_mut()),
         );
         for dir in [&self.dirs.runtime, &self.dirs.base] {
             if dir.exists() {
@@ -503,7 +483,11 @@ fn write_files(dirs: &Dirs, options: &DesktopOptions) -> Result<()> {
     fs::create_dir_all(&settings)?;
     fs::write(
         settings.join("keyfile"),
-        keyfile(&options.keyboard_layouts, options.notifications),
+        keyfile(
+            &options.keyboard_layouts,
+            options.notifications,
+            std::env::var_os(SKIP_VERSION_CHECK_VAR).is_some_and(|v| v == "1"),
+        ),
     )?;
     fs::write(dirs.config().join("monitors.xml"), monitors_xml(options))?;
     fs::write(dirs.base.join("dbus.conf"), bus_config(dirs))?;

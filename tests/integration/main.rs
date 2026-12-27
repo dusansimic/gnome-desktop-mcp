@@ -4,6 +4,11 @@ mod cancel;
 mod capture;
 mod clipboard;
 mod keyboard;
+mod live;
+#[path = "../common/live_guard.rs"]
+mod live_guard;
+mod live_monitors;
+mod live_support;
 mod monitors;
 mod pointer;
 mod recipe;

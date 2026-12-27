@@ -25,6 +25,9 @@ pub const QUIET: Duration = Duration::from_millis(100);
 pub const QUIET_MAX: Duration = Duration::from_millis(400);
 /// Waiting for the screen to settle stops after this long.
 pub const SETTLE_LIMIT: Duration = Duration::from_secs(1);
+/// How long a screenshot waits for the frame that [`Capture::refresh`] asks for. It comes
+/// within a few frames when the Shell works; this is only the bound for when it does not.
+const REFRESH_LIMIT: Duration = Duration::from_millis(500);
 /// The longest side of a screenshot, unless `full` is asked for.
 pub const MAX_SIDE: u32 = 1568;
 /// How many screenshots keep their coordinate conversion.
@@ -69,7 +72,8 @@ pub struct Screenshot {
     pub region: Rect,
     /// Image pixels per logical pixel: 1.5 on a 150% monitor, below 1 after downscaling.
     pub scale: f64,
-    /// Whether no frame arrived for 100 ms before the image was taken: `Some(false)` when
+    /// Whether no frame arrived for 100 ms before the image was taken (the one frame that a
+    /// screenshot asks for after that is not counted): `Some(false)` when
     /// the limit was reached (something keeps changing), `None` when settling was switched
     /// off, so nothing was checked.
     pub settled: Option<bool>,
@@ -131,8 +135,9 @@ pub(crate) enum Step {
 /// What apps and the Shell did before the quiet time is counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatchUp {
-    /// Every app answered, and the Shell painted. Count `quiet` from now.
-    Done { quiet: Duration },
+    /// Every app answered, and the Shell painted. Count `quiet` from now. `apps` tells
+    /// whether there was an app to ask. If not, the screen is a bare desktop.
+    Done { quiet: Duration, apps: bool },
     /// An app did not answer in time, so the screen cannot be known to be up to date.
     Behind,
 }
@@ -373,8 +378,13 @@ impl Capture {
         let stream = &self.streams[monitor];
 
         let settled = match (options.settle, caught_up) {
-            (true, Some(CatchUp::Done { quiet })) => {
-                Some(wait_settled(stream, call, Instant::now(), quiet, SETTLE_LIMIT).await?)
+            (true, Some(CatchUp::Done { quiet, apps })) => {
+                let settled =
+                    wait_settled(stream, call, Instant::now(), quiet, SETTLE_LIMIT).await?;
+                if settled && apps {
+                    Self::refresh(stream, shell).await?;
+                }
+                Some(settled)
             }
             (true, _) => Some(false),
             (false, _) => None,
@@ -413,6 +423,40 @@ impl Capture {
             settled,
             monitor,
         })
+    }
+
+    /// Makes sure that the newest frame of `stream` shows everything that was painted so far.
+    ///
+    /// Mutter records a frame of a monitor at most every 33 ms. A frame that comes sooner is
+    /// dropped, and Mutter queues a follow-up paint to record it later. Measured on Mutter
+    /// 50.6 with two monitors: for a monitor whose view is not at (0, 0) of the layout the
+    /// follow-up never paints that view. So when an app draws what a click changed less than
+    /// 33 ms after the last frame, the newest frame can show the screen from before the
+    /// click, and nothing comes after it. The quiet time cannot see that, as no frame
+    /// arrives. After the quiet time, one more paint of the whole stage is not too early,
+    /// so it is recorded, and its frame shows the screen as it is.
+    async fn refresh(stream: &Stream, shell: &ShellClient) -> Result<()> {
+        let before = stream.latest().map_or(0, |f| f.number);
+        let mut progress = stream.subscribe();
+        if !shell.wait_frame().await? {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + REFRESH_LIMIT;
+        loop {
+            if let Some(reason) = stream.failure() {
+                return Err(Error::Capture(reason));
+            }
+            if stream.latest().is_some_and(|f| f.number > before) {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, progress.changed())
+                .await
+                .is_err()
+            {
+                // No frame: the monitor was painted and had nothing to record.
+                return Ok(());
+            }
+        }
     }
 
     /// The index of the monitor that [`Self::wait_still_after`] watches: the one asked for, or the

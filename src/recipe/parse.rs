@@ -32,8 +32,28 @@ const ELEMENT_KEYS: &str = "role, name, text";
 /// Reads a recipe and checks it. `given` are the variables of the caller, which win over
 /// those of the file. Every problem is returned, not only the first.
 pub fn parse(text: &str, given: &BTreeMap<String, String>) -> Result<Recipe, Problems> {
+    parse_with(text, given, &Options::default())
+}
+
+/// What the caller allows in a recipe.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// `desktop.mode: live` is valid. Only a server started with `--allow-live`, or `run
+    /// --allow-live`, may say yes: a recipe can act on the real desktop of the user.
+    pub allow_live: bool,
+}
+
+/// Like [`parse`], with the permissions of the caller.
+pub fn parse_with(
+    text: &str,
+    given: &BTreeMap<String, String>,
+    options: &Options,
+) -> Result<Recipe, Problems> {
     let tree = node::parse(text)?;
-    let mut parser = Parser::default();
+    let mut parser = Parser {
+        allow_live: options.allow_live,
+        ..Parser::default()
+    };
     let recipe = parser.recipe(&tree, given);
     if parser.problems.is_empty() {
         Ok(recipe.expect("a recipe without problems is complete"))
@@ -76,6 +96,10 @@ struct Parser {
     vars: BTreeMap<String, String>,
     /// Monitor rectangles in logical pixels, once the desktop is known.
     monitors: Vec<Rect>,
+    allow_live: bool,
+    /// The recipe runs on the live desktop. Its monitors are not known before the run, so
+    /// coordinates and regions cannot be checked.
+    live: bool,
 }
 
 /// What `parse_step` found, also for a step with problems.
@@ -346,13 +370,18 @@ impl Parser {
             Some((_, node)) => self.desktop(node),
             None => Some(DesktopOptions::default()),
         };
+        let live = self.live;
         let default_options = DesktopOptions::default();
         let options = desktop.as_ref().unwrap_or(&default_options);
-        self.monitors = options
-            .logical_layout()
-            .into_iter()
-            .map(|(x, y, w, h)| Rect::new(x, y, w, h))
-            .collect();
+        self.monitors = if live {
+            Vec::new()
+        } else {
+            options
+                .logical_layout()
+                .into_iter()
+                .map(|(x, y, w, h)| Rect::new(x, y, w, h))
+                .collect()
+        };
 
         let every = match top.take("every") {
             Some((_, node)) => self.duration(node, "every", MAX_DELAY),
@@ -398,6 +427,7 @@ impl Parser {
         Some(Recipe {
             name: name?,
             desktop: desktop?,
+            live,
             every: every?,
             repeat: repeat?,
             record: record?,
@@ -510,17 +540,31 @@ impl Parser {
         if let Some((_, n)) = f.take("mode") {
             match &n.kind {
                 Kind::Str(m) if m == "isolated" => {}
+                Kind::Str(m) if m == "live" && self.allow_live => self.live = true,
                 Kind::Str(m) if m == "live" => {
                     ok = false;
                     self.err(
                         n.loc,
                         "desktop.mode",
-                        "live mode is not supported yet; recipes run on an isolated desktop",
+                        "live mode is not allowed here. It acts on the real desktop of the user, so the server must be started with --allow-live (for the command line: `run --allow-live`). Only the user can add the flag",
                     );
                 }
                 _ => {
                     ok = false;
-                    self.err(n.loc, "desktop.mode", "the only mode is isolated");
+                    self.err(n.loc, "desktop.mode", "the modes are isolated and live");
+                }
+            }
+        }
+        if self.live {
+            // The live desktop is the session of the user: nothing of it is set.
+            for key in ["size", "scale", "layouts", "env", "notifications"] {
+                if let Some((_, n)) = f.take(key) {
+                    ok = false;
+                    self.err(
+                        n.loc,
+                        &format!("desktop.{key}"),
+                        format!("{key} cannot be set in live mode: the live desktop is the session of the user, and it is not changed"),
+                    );
                 }
             }
         }
@@ -954,6 +998,11 @@ impl Parser {
     /// One coordinate, which must lie on the desktop.
     fn coordinate(&mut self, node: &Node, key: &str, horizontal: bool) -> Option<f64> {
         let v = self.number(node, key)?;
+        if self.live {
+            // The monitors are known only when the desktop is open. They can have negative
+            // origins, and then negative coordinates are valid.
+            return Some(v);
+        }
         let limit = self
             .monitors
             .iter()
@@ -1412,7 +1461,9 @@ impl Parser {
                 }
             }
         };
-        let (x, y) = (get(self, &mut f, "x", 0), get(self, &mut f, "y", 0));
+        // A live desktop can have monitors left of or above the primary one.
+        let low = if self.live { -100_000 } else { 0 };
+        let (x, y) = (get(self, &mut f, "x", low), get(self, &mut f, "y", low));
         let (w, h) = (
             get(self, &mut f, "width", 1),
             get(self, &mut f, "height", 1),
@@ -1712,12 +1763,49 @@ steps:
     }
 
     #[test]
-    fn modes_other_than_isolated_are_refused_with_a_clear_message() {
+    fn live_mode_needs_the_permission_of_the_caller() {
         let p = problems("version: 1\nname: t\ndesktop: { mode: live }\nsteps:\n  - sleep: 1s\n");
         assert_eq!(p.len(), 1);
-        assert!(p[0].contains("live mode is not supported yet"), "{p:?}");
+        assert!(p[0].contains("--allow-live"), "{p:?}");
+        assert!(p[0].contains("Only the user can add the flag"), "{p:?}");
         let p = problems("version: 1\nname: t\ndesktop: { mode: other }\nsteps:\n  - sleep: 1s\n");
-        assert!(p[0].contains("the only mode is isolated"), "{p:?}");
+        assert!(p[0].contains("the modes are isolated and live"), "{p:?}");
+    }
+
+    fn live(yaml: &str) -> Result<Recipe, Problems> {
+        parse_with(yaml, &no_vars(), &Options { allow_live: true })
+    }
+
+    #[test]
+    fn live_recipes_are_valid_when_allowed_and_skip_the_geometry_checks() {
+        let r = live(
+            "version: 1\nname: t\ndesktop: { mode: live }\nsteps:\n  - move: { x: -300, y: 5000 }\n  - screenshot: { region: { x: -1920, y: 0, width: 10, height: 10 } }\n",
+        )
+        .unwrap_or_else(|p| panic!("{p}"));
+        assert!(r.live);
+        assert_eq!(r.desktop, DesktopOptions::default());
+        // Without the permission the same file is refused, and an isolated one is not live.
+        assert!(!ok(&with_steps("  - sleep: 1s\n")).live);
+        let r = live("version: 1\nname: t\ndesktop: { mode: isolated }\nsteps:\n  - sleep: 1s\n")
+            .unwrap();
+        assert!(!r.live);
+    }
+
+    #[test]
+    fn live_recipes_cannot_set_what_only_a_private_desktop_has() {
+        for key in [
+            "size: 1280x800",
+            "scale: 2",
+            "layouts: [us]",
+            "env: {A: b}",
+            "notifications: true",
+        ] {
+            let yaml = format!(
+                "version: 1\nname: t\ndesktop: {{ mode: live, {key} }}\nsteps:\n  - sleep: 1s\n"
+            );
+            let e = live(&yaml).unwrap_err().to_string();
+            assert!(e.contains("cannot be set in live mode"), "{key}: {e}");
+        }
     }
 
     #[test]

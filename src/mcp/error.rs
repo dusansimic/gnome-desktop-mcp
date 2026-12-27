@@ -42,7 +42,22 @@ pub fn hint(code: &str) -> &'static str {
             "Call desktop_open to get a desktop_id; ids are lost when the server restarts."
         }
         "desktop_closed" => {
-            "The desktop has ended, for example because its Shell crashed. Call desktop_close to free it, then desktop_open for a new one."
+            "The desktop has ended, for example because its Shell crashed. Call desktop_close to free it, then desktop_open for a new one. On a live desktop it means that the user pressed stop in the top bar or locked the screen: ask the user before you open it again."
+        }
+        "desktop_locked" => {
+            "Ask the user to unlock the screen, then call desktop_close and desktop_open again. Never try to unlock it yourself."
+        }
+        "live_not_allowed" => {
+            "Live mode is off. Only the user can turn it on, by starting the server with `gnome-desktop-mcp serve --allow-live`. Do not add the flag yourself and do not look for a way around it: use an isolated desktop, or ask the user."
+        }
+        "live_already_open" => {
+            "Only one live desktop can be open at a time. Use the open one, or call desktop_close on it first."
+        }
+        "monitors_changed" => {
+            "A monitor was plugged in or out, or its scale or layout changed. Call desktop_close, then desktop_open again, so that coordinates match the new layout."
+        }
+        "accessibility_off" => {
+            "ui_find cannot see widgets while accessibility is off. Screenshots and input still work. Ask the user to turn it on (Settings, Accessibility) and to restart the apps. Do not change the setting yourself."
         }
         "too_many_desktops" => {
             "Call desktop_close on a desktop you no longer need, then try again."
@@ -61,10 +76,13 @@ pub fn hint(code: &str) -> &'static str {
             "Use key names such as Return, Escape, Tab, F5, or chords such as ctrl+shift+s."
         }
         "key_unavailable" => {
-            "Use type_text with method paste (or auto), which does not need the key on the layout."
+            "Use type_text with method paste, which does not need the key on the layout. On a live desktop method auto never pastes, because the clipboard is the user's: ask the user first."
         }
         "clipboard_failed" => {
             "Click a text field so it has focus, then try again, or use method keys."
+        }
+        "clipboard_would_be_lost" => {
+            "Nothing was changed. Use method keys (it needs characters of the active layout), or ask the user to copy the content elsewhere or clear the clipboard first."
         }
         "capture_failed" => {
             "Try again. If it keeps failing, call desktop_status to see if the desktop is still alive."

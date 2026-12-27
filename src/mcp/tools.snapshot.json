@@ -6,7 +6,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Open a private headless GNOME desktop and return its desktop_id. It closes when this server exits; at most 4 can be open. It is NOT a sandbox: apps run as your user and can read your files.",
+    "description": "Open a GNOME desktop and return its desktop_id. Mode isolated (default): a private headless desktop, closed when this server exits, at most 4; NOT a sandbox, apps run as your user. Mode live: you act on the user's REAL desktop with everything on it; the user must have started this server with --allow-live.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -14,33 +14,37 @@
           "additionalProperties": {
             "type": "string"
           },
-          "default": {},
-          "description": "Extra environment variables for every process, name to value.",
+          "description": "Extra environment variables for every process, name to value. Isolated only.",
           "type": "object"
         },
         "layouts": {
-          "description": "Keyboard layouts such as [\"us\", \"rs+latin\"]; the first is active. Default [\"us\"].",
+          "description": "Keyboard layouts such as [\"us\", \"rs+latin\"]; the first is active. Default [\"us\"].\nIsolated only.",
           "items": {
             "type": "string"
           },
           "minItems": 1,
           "type": "array"
         },
+        "mode": {
+          "description": "\"isolated\" (default) starts a private desktop. \"live\" acts on the REAL desktop of the\nuser, with all that is on it: open windows, documents, sessions and the clipboard. The\nuser must allow it (server flag --allow-live), and the other arguments must not be\ngiven. Closing a live desktop closes nothing of the user.",
+          "enum": [
+            "isolated",
+            "live"
+          ],
+          "type": "string"
+        },
         "notifications": {
-          "default": false,
-          "description": "Show notification banners. They cover part of the screen.",
+          "description": "Show notification banners. They cover part of the screen. Isolated only.",
           "type": "boolean"
         },
         "scale": {
-          "default": 1.0,
-          "description": "Display scale, 1 to 4. Coordinates stay logical pixels.",
+          "description": "Display scale, 1 to 4. Default 1. Coordinates stay logical pixels. Isolated only.",
           "maximum": 4.0,
           "minimum": 1.0,
           "type": "number"
         },
         "size": {
-          "default": "1280x800",
-          "description": "Monitor size in pixels, WIDTHxHEIGHT.",
+          "description": "Monitor size in pixels, WIDTHxHEIGHT. Default 1280x800. Isolated only.",
           "pattern": "^[0-9]+x[0-9]+$",
           "type": "string"
         }

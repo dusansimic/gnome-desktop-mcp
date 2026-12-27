@@ -18,7 +18,7 @@ use super::result::{RepeatRecord, RunStatus, StepRecord, StepStatus};
 use super::runner::Observer;
 use super::schema::Recipe;
 use super::{Problems, vars};
-use crate::desktop::Registry;
+use crate::desktop::{LivePolicy, Registry};
 use crate::error::Error;
 
 pub const EXIT_PASSED: u8 = 0;
@@ -31,6 +31,8 @@ pub struct ValidateOptions {
     pub file: PathBuf,
     pub vars: Vec<String>,
     pub json: bool,
+    /// Accept `mode: live`, as `run --allow-live` does.
+    pub allow_live: bool,
 }
 
 pub struct RunOptions {
@@ -38,6 +40,8 @@ pub struct RunOptions {
     pub vars: Vec<String>,
     pub out: Option<PathBuf>,
     pub json: bool,
+    /// The recipe may act on the real desktop of the user. Only the user adds this flag.
+    pub allow_live: bool,
 }
 
 /// `name=value` pairs of `--var`. A name given twice is a mistake, not an override.
@@ -58,14 +62,19 @@ pub fn parse_vars(pairs: &[String]) -> Result<BTreeMap<String, String>, String> 
 }
 
 /// Reads and checks a recipe. On failure returns what to print, already with the exit code.
-fn load(file: &std::path::Path, var_args: &[String], json: bool) -> Result<Recipe, ExitCode> {
+fn load(
+    file: &std::path::Path,
+    var_args: &[String],
+    json: bool,
+    allow_live: bool,
+) -> Result<Recipe, ExitCode> {
     let usage = |message: String| {
         eprintln!("gnome-desktop-mcp: {message}");
         ExitCode::from(EXIT_INVALID)
     };
     let given = parse_vars(var_args).map_err(usage)?;
     let text = super::read_file(file).map_err(|e| usage(e.to_string()))?;
-    super::parse(&text, &given).map_err(|problems| {
+    super::parse_with(&text, &given, &super::ParseOptions { allow_live }).map_err(|problems| {
         print_problems(&problems, json);
         ExitCode::from(EXIT_INVALID)
     })
@@ -115,7 +124,12 @@ fn describe(valid: &ValidOut) -> String {
 }
 
 pub fn validate(options: ValidateOptions) -> ExitCode {
-    let recipe = match load(&options.file, &options.vars, options.json) {
+    let recipe = match load(
+        &options.file,
+        &options.vars,
+        options.json,
+        options.allow_live,
+    ) {
         Ok(recipe) => recipe,
         Err(code) => return code,
     };
@@ -180,7 +194,12 @@ impl Observer for Progress {
 }
 
 pub fn run(options: RunOptions) -> ExitCode {
-    let recipe = match load(&options.file, &options.vars, options.json) {
+    let recipe = match load(
+        &options.file,
+        &options.vars,
+        options.json,
+        options.allow_live,
+    ) {
         Ok(recipe) => recipe,
         Err(code) => return code,
     };
@@ -213,7 +232,12 @@ async fn play(recipe: Recipe, options: RunOptions) -> u8 {
             return EXIT_FAILED;
         }
     };
-    let registry = Arc::new(Registry::new());
+    let policy = if options.allow_live {
+        LivePolicy::FromEnvironment
+    } else {
+        LivePolicy::Forbidden
+    };
+    let registry = Arc::new(Registry::new().with_live(policy));
     let runs = Runs::new(registry.clone());
     let observer: Arc<dyn Observer> = Arc::new(Progress {
         repeats: recipe.repeat.times,

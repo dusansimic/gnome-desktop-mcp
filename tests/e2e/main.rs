@@ -5,6 +5,9 @@ mod client;
 mod doctor;
 mod fixture;
 mod lifecycle;
+mod live;
+#[path = "../common/live_guard.rs"]
+mod live_guard;
 mod recipe;
 mod scenario;
 mod text_editor;

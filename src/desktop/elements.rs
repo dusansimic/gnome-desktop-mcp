@@ -58,6 +58,7 @@ impl Desktop {
     /// Looks for elements, see [`crate::ui::Ui::search`]. Dropping the future stops the
     /// search.
     pub async fn ui_find(&self, query: &Query, options: &FindOptions) -> Result<Found> {
+        self.ensure_accessibility().await?;
         self.alive(self.ui.search(query, options, &Limits::default()))
             .await
     }
@@ -69,6 +70,7 @@ impl Desktop {
     /// The point to click on an element, found now. Fails with `element_not_found`,
     /// `element_ambiguous`, `element_gone` or `element_not_clickable`.
     pub async fn aim_element(&self, target: &Target) -> Result<Aimed> {
+        self.ensure_accessibility().await?;
         self.alive(self.aim_element_with(target, &Limits::default()))
             .await
     }

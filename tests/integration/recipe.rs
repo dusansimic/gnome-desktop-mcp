@@ -269,6 +269,13 @@ async fn cancelling_in_the_middle_of_a_drag_releases_the_button() {
     );
     // The cancel returns when the button is up, long before the 20 s drag would end.
     assert!(cancelled_at.elapsed() < Duration::from_secs(5));
+    // The app logs the release a moment after the compositor sent it, so wait a little.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.wait_event("the release", "release", 0, |_| true),
+    )
+    .await
+    .expect("the button was not released by the cancel");
     assert_eq!(
         fixture.events_of("release").len(),
         1,

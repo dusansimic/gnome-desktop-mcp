@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use super::{CloseReport, Desktop, DesktopOptions};
+use super::{CloseReport, Desktop, DesktopOptions, LiveTarget};
 use crate::error::{Error, Result};
 use crate::mutter::Monitor;
 
@@ -26,6 +26,22 @@ pub trait Closable: Send + Sync + 'static {
     fn is_closed(&self) -> bool;
 
     fn close(self) -> impl Future<Output = Self::Report> + Send;
+
+    /// Resolves when the desktop ends by itself. A desktop that cannot tell never resolves.
+    fn wait_closed(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
+    /// The error for a call on a desktop that has ended.
+    fn closed_error(&self) -> impl Future<Output = Error> + Send {
+        async { Error::DesktopClosed }
+    }
+
+    /// Tells more about a failure that happened on a desktop that is still open. A live
+    /// desktop tells that the screen is locked, when that is why Mutter refused.
+    fn explain(&self, error: Error) -> impl Future<Output = Error> + Send {
+        async { error }
+    }
 }
 
 impl Closable for Desktop {
@@ -37,6 +53,46 @@ impl Closable for Desktop {
 
     fn close(self) -> impl Future<Output = CloseReport> + Send {
         Desktop::close(self)
+    }
+
+    fn wait_closed(&self) -> impl Future<Output = ()> + Send {
+        Desktop::wait_closed(self)
+    }
+
+    fn closed_error(&self) -> impl Future<Output = Error> + Send {
+        Desktop::closed_error(self)
+    }
+
+    fn explain(&self, error: Error) -> impl Future<Output = Error> + Send {
+        Desktop::explain(self, error)
+    }
+}
+
+/// Whether live desktops may be opened, and where they are.
+#[derive(Debug, Clone, Default)]
+pub enum LivePolicy {
+    /// The server was started without `--allow-live`.
+    #[default]
+    Forbidden,
+    /// Allowed, in the session this process runs in.
+    FromEnvironment,
+    /// Allowed, in the session at this target. For tests, which start a Shell of their
+    /// own.
+    Fixed(LiveTarget),
+}
+
+impl LivePolicy {
+    pub fn is_allowed(&self) -> bool {
+        !matches!(self, Self::Forbidden)
+    }
+
+    /// The target, or `live_not_allowed`.
+    pub fn target(&self) -> Result<LiveTarget> {
+        match self {
+            Self::Forbidden => Err(Error::LiveNotAllowed),
+            Self::FromEnvironment => LiveTarget::from_env(),
+            Self::Fixed(target) => Ok(target.clone()),
+        }
     }
 }
 
@@ -50,12 +106,14 @@ struct Entry<D> {
 /// The open desktops of one server.
 pub struct Registry<D: Closable = Desktop> {
     entries: Mutex<HashMap<String, Arc<Entry<D>>>>,
+    live: LivePolicy,
 }
 
 impl<D: Closable> Default for Registry<D> {
     fn default() -> Self {
         Self {
             entries: Mutex::default(),
+            live: LivePolicy::default(),
         }
     }
 }
@@ -77,21 +135,35 @@ impl<D: Closable> Deref for Lease<D> {
 }
 
 impl<D: Closable> Lease<D> {
+    /// Resolves when the desktop ends by itself, with the error that tells why, or with
+    /// `None` when somebody closes it on purpose. A run that waits (a `sleep` step) learns
+    /// of the end through this, and not only at its next step.
+    pub async fn ended(&self) -> Option<Error> {
+        tokio::select! {
+            () = self.closing.cancelled() => None,
+            () = self.wait_closed() => Some(self.closed_error().await),
+        }
+    }
+
     /// Runs a call on the desktop. It ends with [`Error::DesktopClosed`] when the desktop
     /// is already dead, dies while the call runs, or is closed by someone else. A failure
     /// on a desktop that has died is blamed on that, not on the symptom.
     pub async fn run<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
         if self.is_closed() {
-            return Err(Error::DesktopClosed);
+            return Err(self.closed_error().await);
         }
         let result = tokio::select! {
             biased;
             () = self.closing.cancelled() => return Err(Error::DesktopClosed),
+            // The end of the desktop stops the call at once, instead of letting it run
+            // into its own timeout.
+            () = self.wait_closed() => return Err(self.closed_error().await),
             result = call => result,
         };
         match result {
-            Err(_) if self.is_closed() => Err(Error::DesktopClosed),
-            other => other,
+            Err(_) if self.is_closed() => Err(self.closed_error().await),
+            Err(e) => Err(self.explain(e).await),
+            ok => ok,
         }
     }
 }
@@ -99,6 +171,17 @@ impl<D: Closable> Lease<D> {
 impl<D: Closable> Registry<D> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets whether live desktops may be opened. They are refused by default.
+    #[must_use]
+    pub fn with_live(mut self, live: LivePolicy) -> Self {
+        self.live = live;
+        self
+    }
+
+    pub fn live_policy(&self) -> &LivePolicy {
+        &self.live
     }
 
     /// Keeps `desktop` under a new random id.
@@ -209,9 +292,25 @@ impl Registry<Desktop> {
         cancelled: &CancellationToken,
     ) -> Result<Opened> {
         let desktop = Desktop::open_isolated(options).await?;
+        self.register(desktop, cancelled).await
+    }
+
+    /// Attaches to the live desktop, if the server allows it, and registers it.
+    pub async fn open_live(&self, cancelled: &CancellationToken) -> Result<Opened> {
+        let desktop = Desktop::open_live(self.live.target()?).await?;
+        self.register(desktop, cancelled).await
+    }
+
+    async fn register(&self, desktop: Desktop, cancelled: &CancellationToken) -> Result<Opened> {
         if cancelled.is_cancelled() {
             desktop.close().await;
             return Err(Error::Cancelled);
+        }
+        let mut warnings = Vec::new();
+        if desktop.is_live() && desktop.ensure_accessibility().await.is_err() {
+            warnings.push(
+                "Accessibility is off in this session, so ui_find and the tools that use it fail with accessibility_off. Screenshots, pointer and keyboard work. Turn accessibility on yourself if you want elements (this server never changes it).".to_owned(),
+            );
         }
         let opened = Opened {
             monitors: desktop
@@ -220,6 +319,8 @@ impl Registry<Desktop> {
                 .map(|s| s.monitor.clone())
                 .collect(),
             log_dir: desktop.log_dir(),
+            live: desktop.is_live(),
+            warnings,
             id: String::new(),
         };
         let id = self.insert(desktop)?;
@@ -233,6 +334,10 @@ pub struct Opened {
     pub id: String,
     pub monitors: Vec<Monitor>,
     pub log_dir: std::path::PathBuf,
+    /// Whether this is the desktop of the user.
+    pub live: bool,
+    /// Things the caller should know about, for example that accessibility is off.
+    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]

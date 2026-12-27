@@ -1,0 +1,7 @@
+{
+  "uuid": "gdm-test-closer@example.org",
+  "name": "gnome-desktop-mcp test closer",
+  "description": "Test only. Lets a test do what the top bar stop button and the lock screen do to remote sessions, on a Shell that the test started itself.",
+  "shell-version": ["50"],
+  "version": 1
+}

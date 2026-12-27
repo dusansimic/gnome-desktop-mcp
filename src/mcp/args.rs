@@ -188,35 +188,82 @@ impl UiFindArgs {
     }
 }
 
+// Which desktop to open. No doc comments here: they would turn the schema into `oneOf`.
+// Isolated is a private headless desktop; live is the real desktop of the user.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenMode {
+    #[default]
+    Isolated,
+    Live,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopOpenArgs {
-    /// Monitor size in pixels, WIDTHxHEIGHT.
-    #[serde(default = "default_size")]
-    #[schemars(regex(pattern = r"^[0-9]+x[0-9]+$"))]
-    pub size: String,
-    /// Display scale, 1 to 4. Coordinates stay logical pixels.
-    #[serde(default = "one")]
-    #[schemars(range(min = 1.0, max = 4.0))]
-    pub scale: f64,
-    /// Extra environment variables for every process, name to value.
+    /// "isolated" (default) starts a private desktop. "live" acts on the REAL desktop of the
+    /// user, with all that is on it: open windows, documents, sessions and the clipboard. The
+    /// user must allow it (server flag --allow-live), and the other arguments must not be
+    /// given. Closing a live desktop closes nothing of the user.
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub mode: OpenMode,
+    /// Monitor size in pixels, WIDTHxHEIGHT. Default 1280x800. Isolated only.
+    #[schemars(regex(pattern = r"^[0-9]+x[0-9]+$"))]
+    pub size: Option<String>,
+    /// Display scale, 1 to 4. Default 1. Coordinates stay logical pixels. Isolated only.
+    #[schemars(range(min = 1.0, max = 4.0))]
+    pub scale: Option<f64>,
+    /// Extra environment variables for every process, name to value. Isolated only.
+    pub env: Option<BTreeMap<String, String>>,
     /// Keyboard layouts such as ["us", "rs+latin"]; the first is active. Default ["us"].
+    /// Isolated only.
     #[schemars(length(min = 1))]
     pub layouts: Option<Vec<String>>,
-    /// Show notification banners. They cover part of the screen.
-    #[serde(default)]
-    pub notifications: bool,
+    /// Show notification banners. They cover part of the screen. Isolated only.
+    pub notifications: Option<bool>,
+}
+
+/// What `desktop_open` asks for, after checking the arguments against the mode.
+#[derive(Debug, PartialEq)]
+pub enum OpenPlan {
+    Isolated(DesktopOptions),
+    Live,
 }
 
 impl DesktopOpenArgs {
+    pub fn mode(&self) -> OpenMode {
+        self.mode
+    }
+
+    pub fn plan(&self) -> Result<OpenPlan> {
+        match self.mode() {
+            OpenMode::Isolated => self.options().map(OpenPlan::Isolated),
+            OpenMode::Live => {
+                let given = [
+                    ("size", self.size.is_some()),
+                    ("scale", self.scale.is_some()),
+                    ("env", self.env.is_some()),
+                    ("layouts", self.layouts.is_some()),
+                    ("notifications", self.notifications.is_some()),
+                ];
+                match given.iter().find(|(_, given)| *given) {
+                    Some((name, _)) => bad(format!(
+                        "{name} cannot be set in live mode: the live desktop is the session of the user, and it is not changed"
+                    )),
+                    None => Ok(OpenPlan::Live),
+                }
+            }
+        }
+    }
+
+    /// The options of an isolated desktop.
     pub fn options(&self) -> Result<DesktopOptions> {
+        let size = self.size.clone().unwrap_or_else(default_size);
         let mut options = DesktopOptions {
-            monitors: vec![parse_size(&self.size)?],
-            scale: self.scale,
-            env: pairs(&self.env),
-            notifications: self.notifications,
+            monitors: vec![parse_size(&size)?],
+            scale: self.scale.unwrap_or_else(one),
+            env: self.env.as_ref().map(pairs).unwrap_or_default(),
+            notifications: self.notifications.unwrap_or_default(),
             ..Default::default()
         };
         if let Some(layouts) = &self.layouts {
@@ -835,6 +882,40 @@ mod tests {
             ]
         );
         assert!(options.notifications);
+    }
+
+    #[test]
+    fn live_mode_takes_no_settings_of_a_private_desktop() {
+        let live: DesktopOpenArgs = parse(json!({"mode": "live"}));
+        assert_eq!(live.plan().unwrap(), OpenPlan::Live);
+        for name in ["size", "scale", "env", "layouts", "notifications"] {
+            let value = match name {
+                "size" => json!("1x1"),
+                "scale" => json!(1),
+                "env" => json!({}),
+                "layouts" => json!(["us"]),
+                _ => json!(false),
+            };
+            let args: DesktopOpenArgs = parse(json!({"mode": "live", name: value}));
+            let e = args.plan().unwrap_err();
+            assert_eq!(e.code(), "invalid_argument", "{name}");
+            assert!(e.to_string().contains(name), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_default_mode_is_isolated() {
+        let args: DesktopOpenArgs = parse(json!({}));
+        assert_eq!(args.mode(), OpenMode::Isolated);
+        assert_eq!(
+            args.plan().unwrap(),
+            OpenPlan::Isolated(DesktopOptions::default())
+        );
+        let explicit: DesktopOpenArgs = parse(json!({"mode": "isolated"}));
+        assert_eq!(explicit.mode(), OpenMode::Isolated);
+        let bad: std::result::Result<DesktopOpenArgs, serde_json::Error> =
+            serde_json::from_value(json!({"mode": "remote"}));
+        assert!(bad.is_err());
     }
 
     #[test]

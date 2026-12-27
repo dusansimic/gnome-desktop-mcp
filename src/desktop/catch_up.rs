@@ -13,6 +13,10 @@
 //! A reply does not prove that the app painted: GTK paints at a lower priority than it
 //! answers on D-Bus. The quiet time that follows covers that, and it grows with how slow
 //! the second round trip was (see [`quiet_for`]).
+//!
+//! A quiet stream can also hide a frame that Mutter did not record (see
+//! `Capture::refresh`), so a screenshot of a screen with apps asks for one more frame after
+//! the quiet time.
 
 use std::time::{Duration, Instant};
 
@@ -56,7 +60,10 @@ impl Desktop {
         // No app has a window there, so there is nothing to wait for. The Shell is left alone
         // too: making it paint changes what a screenshot of a bare desktop shows.
         if pids.is_empty() {
-            return Ok(CatchUp::Done { quiet: QUIET });
+            return Ok(CatchUp::Done {
+                quiet: QUIET,
+                apps: false,
+            });
         }
         let end = call + limit.saturating_sub(reserve);
         let left = || end.saturating_duration_since(Instant::now());
@@ -78,6 +85,7 @@ impl Desktop {
         // holds what they were busy with, and that is over.
         Ok(CatchUp::Done {
             quiet: quiet_for(&trips),
+            apps: true,
         })
     }
 

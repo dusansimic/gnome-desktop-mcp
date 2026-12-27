@@ -193,9 +193,14 @@ impl From<&RecordingInfo> for RecordingOut {
 #[derive(Debug, Serialize)]
 pub struct OpenOut {
     pub desktop_id: String,
+    /// "isolated" or "live".
+    pub mode: &'static str,
     pub monitors: Vec<MonitorOut>,
-    /// Logs of the Shell, the buses and the apps.
+    /// Logs of the Shell, the buses and the apps. On a live desktop only the apps.
     pub log_dir: String,
+    /// Things to know about this desktop, for example that accessibility is off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -337,6 +342,10 @@ pub struct StatusOut {
     /// The recipe that runs on this desktop, if one does. Manual input is refused then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipe_run: Option<String>,
+    /// The monitors differ from those at open (plugged, moved, other scale). The pointer
+    /// and screenshot tools fail until the desktop is opened again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitors_changed: Option<String>,
 }
 
 impl From<&Status> for StatusOut {
@@ -347,6 +356,7 @@ impl From<&Status> for StatusOut {
             pointer: PointOut::at(s.pointer.0, s.pointer.1),
             recordings: s.recordings.iter().map(RecordingOut::from).collect(),
             recipe_run: None,
+            monitors_changed: s.monitors_changed.clone(),
         }
     }
 }

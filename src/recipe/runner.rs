@@ -365,6 +365,7 @@ mod tests {
         Recipe {
             name: "t".into(),
             desktop: DesktopOptions::default(),
+            live: false,
             every: ms_(100),
             repeat: Repeat::default(),
             record: false,
