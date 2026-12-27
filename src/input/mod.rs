@@ -39,6 +39,9 @@ const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
 /// selection before that makes GTK drop the paste. (Mutter's own copy of the text does not
 /// count as the application: see [`clipboard::Clipboard::settle`].)
 const PASTE_SETTLE: Duration = Duration::from_millis(150);
+/// How often a paste offers its text again when somebody else takes the clipboard before
+/// the paste key is pressed.
+const PASTE_REOFFERS: usize = 3;
 /// `NotifyPointerAxis` flags: the source is a finger; and the end of the scroll.
 const AXIS_FINGER: u32 = 4;
 const AXIS_FINISH: u32 = 1;
@@ -615,15 +618,25 @@ impl Inner {
         let mut clipboard = st.clipboard.take().expect("just enabled");
         let outcome = async {
             cancel.check()?;
-            let old = clipboard.save(&self.session, self.clipboard).await?;
+            let mut old = clipboard.save(&self.session, self.clipboard).await?;
             // From here on the clipboard is ours, so the old text must go back.
-            let offered = clipboard.offer(&self.session, text).await?;
+            let mut offered = clipboard.offer(&self.session, text).await?;
             let mut pressed = false;
             let pasted = async {
                 // Mutter's clipboard manager asks for the text as soon as it is offered.
                 // That is not the application, so wait for it, and count the requests
                 // that come after the key.
-                let since = cancel.race(clipboard.settle(offered)).await?;
+                let mut since = cancel.race(clipboard.settle(offered)).await?;
+                // A copy that was made just before the paste can reach Mutter after our
+                // offer. It is the clipboard to put back then, and we offer again.
+                for _ in 0..PASTE_REOFFERS {
+                    if clipboard.is_ours()? {
+                        break;
+                    }
+                    old = clipboard.save(&self.session, self.clipboard).await?;
+                    offered = clipboard.offer(&self.session, text).await?;
+                    since = cancel.race(clipboard.settle(offered)).await?;
+                }
                 cancel.check()?;
                 pressed = true;
                 self.press_chord(st, &chord).await?;

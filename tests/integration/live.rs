@@ -196,7 +196,7 @@ async fn the_clipboard_text_is_back_after_an_explicit_paste_on_a_live_desktop() 
     input.press_key("ctrl+a").await.unwrap();
     input.press_key("ctrl+c").await.unwrap();
     fixture
-        .wait_event("the application copies", "clipboard", 0, |e| {
+        .wait_event("the application copies", "copied", 0, |e| {
             e["local"] == true
         })
         .await;
@@ -230,7 +230,7 @@ async fn a_picture_on_the_clipboard_is_back_after_a_paste() {
     input.click(x, y, Button::Left, 1, &[]).await.unwrap();
     input.press_key("F9").await.unwrap();
     fixture
-        .wait_event("the picture is on the clipboard", "clipboard", 0, |e| {
+        .wait_event("the picture is on the clipboard", "copied", 0, |e| {
             e["local"] == true && formats_of(e).contains(&"image/png".to_owned())
         })
         .await;
@@ -278,7 +278,7 @@ async fn the_clipboard_text_survives_the_end_of_a_live_desktop_after_a_paste() {
     input.press_key("ctrl+a").await.unwrap();
     input.press_key("ctrl+c").await.unwrap();
     fixture
-        .wait_event("the application copies", "clipboard", 0, |e| {
+        .wait_event("the application copies", "copied", 0, |e| {
             e["local"] == true
         })
         .await;
@@ -324,7 +324,7 @@ async fn a_picture_on_the_clipboard_survives_the_end_of_a_live_desktop_after_a_p
     input.click(x, y, Button::Left, 1, &[]).await.unwrap();
     input.press_key("F9").await.unwrap();
     fixture
-        .wait_event("the picture is on the clipboard", "clipboard", 0, |e| {
+        .wait_event("the picture is on the clipboard", "copied", 0, |e| {
             e["local"] == true && formats_of(e).contains(&"image/png".to_owned())
         })
         .await;
@@ -380,7 +380,7 @@ async fn only_the_text_of_a_rich_clipboard_survives_the_end_of_a_live_desktop() 
     input.click(x, y, Button::Left, 1, &[]).await.unwrap();
     input.press_key("F8").await.unwrap();
     fixture
-        .wait_event("text and HTML are on the clipboard", "clipboard", 0, |e| {
+        .wait_event("text and HTML are on the clipboard", "copied", 0, |e| {
             e["local"] == true && formats_of(e).contains(&"text/html".to_owned())
         })
         .await;

@@ -13,6 +13,8 @@ Optional environment, for the tests of accessibility and widget search:
 - GDM_FIXTURE_PASTE_STALL_MS: block the main loop for this long when Ctrl+V arrives, before the
   window handles it. It stands for an app that is busy when a paste comes, so it reads the
   clipboard late.
+- GDM_FIXTURE_COPY_STALL_MS: block the main loop for this long when the app has copied
+  something, before Mutter hears of it. It stands for a copy that reaches Mutter late.
 - GDM_FIXTURE_APP_ID: the application id (default dev.dusansimic.GnomeDesktopMcpFixture). Two
   fixtures with the same id are one app: the second one only opens windows in the first.
 - GDM_FIXTURE_WINDOWS: how many windows to open, all with that title (default 1).
@@ -135,14 +137,7 @@ class Window(Gtk.ApplicationWindow):
         self._add_key_logging(self)
         self._add_press_logging(self)
         clipboard = self.get_display().get_clipboard()
-        clipboard.connect(
-            "changed",
-            lambda c: self.log.write(
-                "clipboard",
-                local=c.is_local(),
-                formats=_mime_types(c.get_formats()),
-            ),
-        )
+        clipboard.connect("changed", self._on_clipboard_changed)
         if COPY_IMAGE:
             # Mutter takes a selection only with the serial of a key press, so the picture
             # goes on the clipboard when F9 is pressed in the window.
@@ -164,6 +159,23 @@ class Window(Gtk.ApplicationWindow):
             self._build_extras(box)
         self._last_bounds = None
         self.add_tick_callback(self._report_when_laid_out)
+
+    def _on_clipboard_changed(self, clipboard):
+        self.log.write(
+            "clipboard",
+            local=clipboard.is_local(),
+            formats=_mime_types(clipboard.get_formats()),
+        )
+        if clipboard.is_local():
+            # The request to Mutter is written, but it is sent only when the main loop goes on.
+            time.sleep(int(os.environ.get("GDM_FIXTURE_COPY_STALL_MS", "0")) / 1000)
+            GLib.idle_add(self._log_copied, _mime_types(clipboard.get_formats()))
+
+    def _log_copied(self, formats):
+        """Logs "copied" when Mutter has the copy, which is later than the GTK signal."""
+        self.get_display().sync()
+        self.log.write("copied", local=True, formats=formats)
+        return GLib.SOURCE_REMOVE
 
     def _copy_picture(self):
         if COPY_IMAGE and not self._picture_copied:

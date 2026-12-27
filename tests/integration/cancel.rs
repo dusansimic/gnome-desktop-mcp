@@ -166,7 +166,7 @@ async fn a_cancelled_paste_puts_the_clipboard_back_and_the_next_paste_works() {
     input.press_key("ctrl+a").await.unwrap();
     input.press_key("ctrl+c").await.unwrap();
     fixture
-        .wait_event("the application copies", "clipboard", 0, |e| {
+        .wait_event("the application copies", "copied", 0, |e| {
             e["local"] == true
         })
         .await;

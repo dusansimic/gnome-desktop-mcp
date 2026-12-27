@@ -39,7 +39,9 @@ use zbus::Variant;
 
 use crate::error::{CALL_TIMEOUT, Error, Result, within};
 use crate::mutter::MutterSession;
-use crate::mutter::remote_desktop::{SelectionOwnerChangedStream, SelectionTransferStream};
+use crate::mutter::remote_desktop::{
+    SelectionOwnerChanged, SelectionOwnerChangedStream, SelectionTransferStream,
+};
 
 /// Text formats we offer and understand, best first.
 const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
@@ -123,6 +125,24 @@ struct Owner {
     is_us: bool,
 }
 
+impl Owner {
+    fn from_signal(signal: &SelectionOwnerChanged) -> Result<Self> {
+        let options = signal.args()?.options;
+        Ok(Self {
+            mimes: options
+                .get("mime-types")
+                // Mutter wraps the list in a one-element tuple, "(as)", not a bare "as".
+                .and_then(|v| <(Vec<String>,)>::try_from(v.try_clone().ok()?).ok())
+                .map(|(mimes,)| mimes)
+                .unwrap_or_default(),
+            is_us: options
+                .get("session-is-owner")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false),
+        })
+    }
+}
+
 pub struct Clipboard {
     /// What our selection serves; `None` when we do not own the clipboard.
     offer: Arc<Mutex<Option<Vec<Format>>>>,
@@ -164,19 +184,7 @@ impl Clipboard {
         let mut changes = Vec::new();
         // Mutter sends the owner before it answers EnableClipboard, so it is queued already.
         while let Some(signal) = self.owner_changes.next().now_or_never().flatten() {
-            let options = signal.args()?.options;
-            self.owner = Owner {
-                mimes: options
-                    .get("mime-types")
-                    // Mutter wraps the list in a one-element tuple, "(as)", not a bare "as".
-                    .and_then(|v| <(Vec<String>,)>::try_from(v.try_clone().ok()?).ok())
-                    .map(|(mimes,)| mimes)
-                    .unwrap_or_default(),
-                is_us: options
-                    .get("session-is-owner")
-                    .and_then(|v| bool::try_from(v).ok())
-                    .unwrap_or(false),
-            };
+            self.owner = Owner::from_signal(&signal)?;
             changes.push(self.owner.is_us);
         }
         if !self.owner.is_us {
@@ -368,14 +376,37 @@ impl Clipboard {
         }
     }
 
+    /// Whether what we offered is still the clipboard.
+    pub fn is_ours(&mut self) -> Result<bool> {
+        self.drain_owner()?;
+        Ok(self.owner.is_us)
+    }
+
     /// Waits until an application has taken the text since `since` transfers had happened.
+    /// Fails at once if somebody else takes the clipboard first: nobody asks us then.
     pub async fn wait_served(&mut self, since: u64, timeout: Duration) -> Result<()> {
-        let wait = self.served.wait_for(|n| *n > since);
-        match tokio::time::timeout(timeout, wait).await {
-            Ok(Ok(_)) => Ok(()),
-            _ => Err(Error::Clipboard(
-                "no application asked for the pasted text; is a text field focused?".into(),
-            )),
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            tokio::select! {
+                biased;
+                served = self.served.wait_for(|n| *n > since) => {
+                    return served.map(drop).map_err(|_| Error::DesktopClosed);
+                }
+                Some(signal) = self.owner_changes.next() => {
+                    self.owner = Owner::from_signal(&signal)?;
+                    if !self.owner.is_us {
+                        *self.offer.lock().expect("offer lock") = None;
+                        return Err(Error::Clipboard(
+                            "another program took the clipboard during the paste, so the application may have pasted something else; look at the text field before you try again".into(),
+                        ));
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(Error::Clipboard(
+                        "no application asked for the pasted text; is a text field focused?".into(),
+                    ));
+                }
+            }
         }
     }
 }

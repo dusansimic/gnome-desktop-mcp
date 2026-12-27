@@ -20,7 +20,7 @@ async fn the_old_clipboard_text_is_back_after_a_paste() {
     input.press_key("ctrl+c").await.unwrap();
     // The application may take a while to claim the clipboard; do not paste before it has.
     fixture
-        .wait_event("the application copies", "clipboard", 0, |e| {
+        .wait_event("the application copies", "copied", 0, |e| {
             e["local"] == true
         })
         .await;
@@ -68,8 +68,9 @@ fn paste() -> TypeOptions {
     }
 }
 
-/// Puts "OLD" on the clipboard, owned by the application.
-async fn copy_old(desktop: &gnome_desktop_mcp::desktop::Desktop, fixture: &Fixture) {
+/// Puts "OLD" on the clipboard and waits for `event`: "copied" means that Mutter has the
+/// copy, "clipboard" only that the application says so.
+async fn copy_old(desktop: &gnome_desktop_mcp::desktop::Desktop, fixture: &Fixture, event: &str) {
     let (x, y) = fixture.center("entry");
     let input = desktop.input();
     input.click(x, y, Default::default(), 1, &[]).await.unwrap();
@@ -81,9 +82,7 @@ async fn copy_old(desktop: &gnome_desktop_mcp::desktop::Desktop, fixture: &Fixtu
     input.press_key("ctrl+a").await.unwrap();
     input.press_key("ctrl+c").await.unwrap();
     fixture
-        .wait_event("the application copies", "clipboard", 0, |e| {
-            e["local"] == true
-        })
+        .wait_event("the application copies", event, 0, |e| e["local"] == true)
         .await;
 }
 
@@ -93,17 +92,48 @@ async fn a_busy_application_gets_the_pasted_text_and_not_the_old_clipboard() {
     // The application is busy for 600 ms when Ctrl+V arrives, much longer than the server
     // waits after the key. It reads the clipboard only after that.
     let fixture = Fixture::launch_with(&desktop, &[("GDM_FIXTURE_PASTE_STALL_MS", "600")]).await;
-    copy_old(&desktop, &fixture).await;
+    copy_old(&desktop, &fixture, "copied").await;
 
     desktop.input().type_text("NEW čćž", paste()).await.unwrap();
     fixture.wait_text("entry", "NEW čćž").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_reaches_mutter_after_the_paste_began_does_not_break_the_paste() {
+    let desktop = open(options()).await;
+    // The application says that it copied, but Mutter hears of it 40 ms later. By then the
+    // paste has made its own offer, and the copy takes the clipboard away from it.
+    let fixture = Fixture::launch_with(&desktop, &[("GDM_FIXTURE_COPY_STALL_MS", "40")]).await;
+    copy_old(&desktop, &fixture, "clipboard").await;
+
+    let input = desktop.input();
+    input.type_text("NEW čćž", paste()).await.unwrap();
+    fixture.wait_text("entry", "NEW čćž").await;
+    // The late copy is what comes back.
+    input.press_key("ctrl+a").await.unwrap();
+    input.press_key("ctrl+v").await.unwrap();
+    fixture.wait_text("entry", "OLD").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clipboard_that_is_taken_during_a_paste_is_an_error_that_says_so() {
+    let desktop = open(options()).await;
+    // So late that Ctrl+V is on its way already.
+    let fixture = Fixture::launch_with(&desktop, &[("GDM_FIXTURE_COPY_STALL_MS", "1000")]).await;
+    copy_old(&desktop, &fixture, "clipboard").await;
+
+    let started = std::time::Instant::now();
+    let e = desktop.input().type_text("NEW", paste()).await.unwrap_err();
+    assert_eq!(e.code(), "clipboard_failed", "{e}");
+    assert!(e.to_string().contains("another program took"), "{e}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paste_that_no_application_takes_is_an_error() {
     let desktop = open(options()).await;
     let fixture = Fixture::launch(&desktop).await;
-    copy_old(&desktop, &fixture).await;
+    copy_old(&desktop, &fixture, "copied").await;
 
     // Focus a button: it takes no text.
     let (x, y) = fixture.center("button");
