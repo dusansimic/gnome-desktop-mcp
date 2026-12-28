@@ -77,13 +77,14 @@ CONF
 
 start system-bus dbus-daemon --nofork --nopidfile --config-file="$work/system.conf"
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$work/system_bus_socket"
-wait_for "system bus" "$work/system-bus.log" test -S "$work/system_bus_socket"
+# A socket file exists before its server listens, so these waits connect for real.
+wait_for "system bus" "$work/system-bus.log" bus_name_owned --system org.freedesktop.DBus
 
 start logind python3 -m dbusmock --system --template logind
 wait_for "mock logind" "$work/logind.log" bus_name_owned --system org.freedesktop.login1
 
 start pipewire pipewire
-wait_for "pipewire socket" "$work/pipewire.log" test -S "$XDG_RUNTIME_DIR/pipewire-0"
+wait_for "pipewire" "$work/pipewire.log" pw-dump
 
 start wireplumber wireplumber
 wait_for "wireplumber" "$work/wireplumber.log" bash -c 'pw-dump | grep -q "WirePlumber"'
