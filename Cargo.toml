@@ -45,4 +45,5 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 zbus = { version = "6.9.0", features = ["tokio"] }
 
 [dev-dependencies]
+rustix = { version = "1.1.7", features = ["net"] }
 tempfile = "3.27.0"
