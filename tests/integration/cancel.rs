@@ -5,7 +5,6 @@
 use std::time::{Duration, Instant};
 
 use gnome_desktop_mcp::input::{Button, TypeMethod, TypeOptions};
-use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::support::{Fixture, open, options};
@@ -174,7 +173,12 @@ async fn a_cancelled_paste_puts_the_clipboard_back_and_the_next_paste_works() {
     // The caller leaves at different points of the paste: before it starts, while the
     // clipboard is taken, and while the chord is pressed. Each time the clipboard must
     // end up as it was.
+    // A cancelled paste may have pressed Ctrl+V already, and a slow app answers it late
+    // with "OLD". So cancelled pastes go into the entry and checked pastes into the
+    // text view: GTK gives a paste to the widget that had the focus at the key press.
+    let (tx, ty) = fixture.center("textview");
     for (round, delay) in [0u64, 15, 40, 90].into_iter().enumerate() {
+        input.click(x, y, Button::Left, 1, &[]).await.unwrap();
         let waiting = timeout(
             Duration::from_millis(delay),
             input.type_text("NEW 日本", PASTE),
@@ -183,29 +187,32 @@ async fn a_cancelled_paste_puts_the_clipboard_back_and_the_next_paste_works() {
         // A paste that was fast enough to finish is fine too.
         drop(waiting);
 
-        // Put a marker in the entry first, so that pasting the old text is a visible change.
+        // Put a marker in the text view first, so that pasting the old text is a visible
+        // change.
+        input.click(tx, ty, Button::Left, 1, &[]).await.unwrap();
         input.press_key("ctrl+a").await.unwrap();
         input.type_text("x", TypeOptions::default()).await.unwrap();
-        fixture.wait_text("entry", "x").await;
+        fixture.wait_text("textview", "x").await;
         let sequence = fixture.events_of("text").len();
         input.press_key("ctrl+a").await.unwrap();
         input.press_key("ctrl+v").await.unwrap();
-        let later = || fixture.events_of("text").into_iter().skip(sequence);
-        crate::support::eventually(
-            &format!("the old clipboard text after cancelled paste {round}"),
-            crate::support::WAIT,
-            || later().any(|e: Value| e["text"] == "OLD").then_some(()),
-        )
-        .await;
+        fixture
+            .wait_event(
+                &format!("the old clipboard text after cancelled paste {round}"),
+                "text",
+                sequence,
+                |e| e["widget"] == "textview" && e["text"] == "OLD",
+            )
+            .await;
     }
 
     // The next paste works, and typing with keys still works.
     input.press_key("ctrl+a").await.unwrap();
     input.type_text("second 日本", PASTE).await.unwrap();
-    fixture.wait_text("entry", "second 日本").await;
+    fixture.wait_text("textview", "second 日本").await;
     input
         .type_text(" end", TypeOptions::default())
         .await
         .unwrap();
-    fixture.wait_text("entry", "second 日本 end").await;
+    fixture.wait_text("textview", "second 日本 end").await;
 }
