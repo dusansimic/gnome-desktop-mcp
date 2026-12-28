@@ -105,12 +105,6 @@ pub fn real_formats(offered: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// Whether the clipboard still belongs to us, given who had it each time Mutter told us of
-/// a change since we took it, oldest first. No change means that it does.
-pub fn still_ours(changes_since: &[bool]) -> bool {
-    changes_since.last().copied().unwrap_or(true)
-}
-
 /// The text format to read from a clipboard that offers `offered`, if it holds text.
 pub fn pick_text_mime(offered: &[String]) -> Option<&'static str> {
     TEXT_MIMES
@@ -177,20 +171,18 @@ impl Clipboard {
         })
     }
 
-    /// Takes in what Mutter has told us about the owner since we looked. Returns who had
-    /// the clipboard after each change, oldest first. When somebody else took the
-    /// clipboard from us, what we offered is dropped: nobody will ask for it again.
-    fn drain_owner(&mut self) -> Result<Vec<bool>> {
-        let mut changes = Vec::new();
+    /// Takes in what Mutter has told us about the owner since we looked. When somebody
+    /// else took the clipboard from us, what we offered is dropped: nobody will ask for it
+    /// again.
+    fn drain_owner(&mut self) -> Result<()> {
         // Mutter sends the owner before it answers EnableClipboard, so it is queued already.
         while let Some(signal) = self.owner_changes.next().now_or_never().flatten() {
             self.owner = Owner::from_signal(&signal)?;
-            changes.push(self.owner.is_us);
         }
         if !self.owner.is_us {
             *self.offer.lock().expect("offer lock") = None;
         }
-        Ok(changes)
+        Ok(())
     }
 
     /// Reads one format of the clipboard, at most `limit` bytes. More than that is an error.
@@ -337,7 +329,9 @@ impl Clipboard {
     /// module documentation). Does nothing if somebody else has taken the clipboard since
     /// we did: what they copied is newer than what we saved.
     pub async fn restore(&mut self, session: &MutterSession, old: Saved) -> Result<()> {
-        if !still_ours(&self.drain_owner()?) {
+        // Not only the changes that are new here: `wait_served` may have seen the one that
+        // took the clipboard from us.
+        if !self.is_ours()? {
             return Ok(());
         }
         match old {
@@ -519,14 +513,5 @@ mod tests {
     fn x11_pseudo_targets_hold_no_data() {
         let all = offered(&["image/png", "TARGETS", "TIMESTAMP", "text/uri-list"]);
         assert_eq!(real_formats(&all), ["image/png", "text/uri-list"]);
-    }
-
-    #[test]
-    fn a_clipboard_somebody_else_took_is_not_taken_back() {
-        assert!(still_ours(&[]));
-        assert!(still_ours(&[true]));
-        assert!(!still_ours(&[true, false]));
-        // Somebody took it, and we have it again.
-        assert!(still_ours(&[false, true]));
     }
 }

@@ -35,9 +35,14 @@ const KEY_INTERVAL: Duration = Duration::from_millis(10);
 const POINTER_READBACK: Duration = Duration::from_millis(250);
 const POINTER_POLL: Duration = Duration::from_millis(5);
 const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long [`Input::close`] still waits for the application to read a paste. Shorter than
+/// [`PASTE_TIMEOUT`]: the client may kill the server soon, and on a live desktop the user's
+/// clipboard must be back before that.
+const PASTE_CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// After the application has read the pasted text it still has to insert it. Replacing the
 /// selection before that makes GTK drop the paste. (Mutter's own copy of the text does not
-/// count as the application: see [`clipboard::Clipboard::settle`].)
+/// count as the application: see [`clipboard::Clipboard::settle`].) Also waited when no
+/// request came, before the old clipboard goes back.
 const PASTE_SETTLE: Duration = Duration::from_millis(150);
 /// How often a paste offers its text again when somebody else takes the clipboard before
 /// the paste key is pressed.
@@ -147,7 +152,9 @@ struct State {
 /// Fires when the caller of an operation is gone.
 ///
 /// Every step of an operation checks it, and every wait is a race against it, so an
-/// operation notices within one step (a pointer move of 16 ms, a typed key of 10 ms).
+/// operation notices within one step (a pointer move of 16 ms, a typed key of 10 ms). The
+/// one exception is the wait for the application after the paste key: see
+/// `Inner::wait_pasted`.
 #[derive(Clone)]
 struct Cancel(CancellationToken);
 
@@ -189,9 +196,13 @@ impl Cancel {
 /// - a running move, drag, scroll or typing stops at its next step, even in the middle
 ///   of a sleep, and then cleans up: held keys and buttons are released and a pasted
 ///   text's old clipboard is restored. The caller does not wait for that cleanup.
+/// - a paste whose key is pressed already still waits for the application to read the
+///   text, and only then restores the old clipboard. The application would paste the old
+///   one otherwise.
 ///
 /// A later operation queues behind the cleanup, so it never sees a key or button held.
-/// [`Input::close`] cancels everything that runs, for the same reason.
+/// [`Input::close`] cancels everything that runs, for the same reason. It waits for a
+/// pressed paste as well, but not as long.
 pub struct Input {
     inner: Arc<Inner>,
 }
@@ -313,7 +324,8 @@ impl Input {
         let _ = tokio::spawn(async move { inner.release_all().await }).await;
     }
 
-    /// Stops what runs, releases everything and ends the session.
+    /// Stops what runs, releases everything and ends the session. A paste whose key is
+    /// pressed gets [`PASTE_CLOSE_WAIT`] to reach the application first.
     pub async fn close(self) {
         self.inner.shutdown.cancel();
         self.release_all().await;
@@ -640,14 +652,12 @@ impl Inner {
                 cancel.check()?;
                 pressed = true;
                 self.press_chord(st, &chord).await?;
-                cancel
-                    .race(clipboard.wait_served(since, PASTE_TIMEOUT))
-                    .await?
+                self.wait_pasted(&mut clipboard, since).await
             }
             .await;
             if pressed {
-                // Cleanup, so it does not listen to the cancel signal. Replacing the
-                // selection before the application has the text makes GTK drop the paste.
+                // Not cancellable, like the wait before it. Replacing the selection before
+                // the application has inserted the text makes GTK drop the paste.
                 sleep(PASTE_SETTLE).await;
             }
             let restored = clipboard.restore(&self.session, old).await;
@@ -656,6 +666,24 @@ impl Inner {
         .await;
         st.clipboard = Some(clipboard);
         outcome
+    }
+
+    /// Waits until the application has read the pasted text. Does not listen to the
+    /// caller's cancel: the key is out, so the application will paste whatever the
+    /// clipboard holds when it reads it. The wait is never longer than for a paste that
+    /// nobody cancels.
+    async fn wait_pasted(&self, clipboard: &mut Clipboard, since: u64) -> Result<()> {
+        let closing = async {
+            self.shutdown.cancelled().await;
+            sleep(PASTE_CLOSE_WAIT).await;
+        };
+        tokio::select! {
+            biased;
+            served = clipboard.wait_served(since, PASTE_TIMEOUT) => served,
+            // Mutter ended the session, so no request can come any more.
+            () = self.session.wait_closed() => Err(Error::DesktopClosed),
+            () = closing => Err(Error::Cancelled),
+        }
     }
 
     fn stream_at(&self, x: f64, y: f64) -> Result<&MonitorStream> {
