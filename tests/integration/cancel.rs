@@ -4,15 +4,65 @@
 
 use std::time::{Duration, Instant};
 
-use gnome_desktop_mcp::input::{Button, TypeMethod, TypeOptions};
+use gnome_desktop_mcp::input::{Button, Input, TypeMethod, TypeOptions};
 use tokio::time::timeout;
 
+use crate::clipboard::copy_old;
 use crate::support::{Fixture, open, options};
 
 const PASTE: TypeOptions = TypeOptions {
     method: TypeMethod::Paste,
     terminal: false,
 };
+
+/// GDK's bit for a held Control key in the state of a key event.
+const CONTROL_MASK: u64 = 1 << 2;
+
+/// Pastes `text` and drops the call as soon as the application has the Ctrl+V key, as a
+/// caller does that gives up. The fixture logs the key before it stalls.
+pub(crate) async fn cancel_a_paste_at_its_key(input: &Input, fixture: &Fixture, text: &str) {
+    let keys = fixture.events_of("key").len();
+    tokio::select! {
+        result = input.type_text(text, PASTE) => {
+            panic!("the paste ended before it was cancelled: {result:?}")
+        }
+        _ = fixture.wait_event("the paste key arrives", "key", keys, |e| {
+            e["name"] == "v" && e["state"].as_u64().is_some_and(|s| s & CONTROL_MASK != 0)
+        }) => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_application_gets_the_new_text_of_a_paste_that_was_cancelled_after_the_key() {
+    let desktop = open(options()).await;
+    // The application is busy for 1.5 s when Ctrl+V arrives, and reads the clipboard only
+    // after that.
+    let fixture = Fixture::launch_with(&desktop, &[("GDM_FIXTURE_PASTE_STALL_MS", "1500")]).await;
+    let input = desktop.input();
+    copy_old(&desktop, &fixture, "copied").await;
+    // "x" replaces the selected "OLD", so that a paste of the old text is a visible change.
+    input.type_text("x", TypeOptions::default()).await.unwrap();
+    fixture.wait_text("entry", "x").await;
+    let marker = fixture.events_of("text").len();
+
+    cancel_a_paste_at_its_key(input, &fixture, "NEW čćž").await;
+    let pasted = fixture
+        .wait_event("the late paste", "text", marker, |e| e["widget"] == "entry")
+        .await;
+    assert_eq!(pasted["text"], "xNEW čćž");
+
+    // The old clipboard comes back after that. This queues behind the cleanup.
+    input.press_key("ctrl+a").await.unwrap();
+    let texts = fixture.events_of("text");
+    assert!(
+        texts[marker..]
+            .iter()
+            .all(|e| !e["text"].as_str().unwrap_or_default().contains("OLD")),
+        "the old clipboard was pasted: {texts:?}"
+    );
+    input.press_key("ctrl+v").await.unwrap();
+    fixture.wait_text("entry", "OLD").await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_long_drag_releases_the_button_long_before_it_would_end() {
@@ -173,9 +223,9 @@ async fn a_cancelled_paste_puts_the_clipboard_back_and_the_next_paste_works() {
     // The caller leaves at different points of the paste: before it starts, while the
     // clipboard is taken, and while the chord is pressed. Each time the clipboard must
     // end up as it was.
-    // A cancelled paste may have pressed Ctrl+V already, and a slow app answers it late
-    // with "OLD". So cancelled pastes go into the entry and checked pastes into the
-    // text view: GTK gives a paste to the widget that had the focus at the key press.
+    // A cancelled paste may have pressed Ctrl+V already, and then its text is still
+    // pasted. So cancelled pastes go into the entry and checked pastes into the text view:
+    // GTK gives a paste to the widget that had the focus at the key press.
     let (tx, ty) = fixture.center("textview");
     for (round, delay) in [0u64, 15, 40, 90].into_iter().enumerate() {
         input.click(x, y, Button::Left, 1, &[]).await.unwrap();

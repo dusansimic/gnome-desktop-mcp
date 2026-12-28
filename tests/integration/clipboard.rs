@@ -70,7 +70,11 @@ fn paste() -> TypeOptions {
 
 /// Puts "OLD" on the clipboard and waits for `event`: "copied" means that Mutter has the
 /// copy, "clipboard" only that the application says so.
-async fn copy_old(desktop: &gnome_desktop_mcp::desktop::Desktop, fixture: &Fixture, event: &str) {
+pub(crate) async fn copy_old(
+    desktop: &gnome_desktop_mcp::desktop::Desktop,
+    fixture: &Fixture,
+    event: &str,
+) {
     let (x, y) = fixture.center("entry");
     let input = desktop.input();
     input.click(x, y, Default::default(), 1, &[]).await.unwrap();
@@ -127,6 +131,15 @@ async fn a_clipboard_that_is_taken_during_a_paste_is_an_error_that_says_so() {
     assert_eq!(e.code(), "clipboard_failed", "{e}");
     assert!(e.to_string().contains("another program took"), "{e}");
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
+
+    // What the application copied is newer than what the paste saved, so it stays.
+    let input = desktop.input();
+    input.press_key("ctrl+a").await.unwrap();
+    input.type_text("x", TypeOptions::default()).await.unwrap();
+    fixture.wait_text("entry", "x").await;
+    input.press_key("ctrl+a").await.unwrap();
+    input.press_key("ctrl+v").await.unwrap();
+    fixture.wait_text("entry", "OLD").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

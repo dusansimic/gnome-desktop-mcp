@@ -12,6 +12,8 @@ use gnome_desktop_mcp::shell;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::cancel::cancel_a_paste_at_its_key;
+use crate::clipboard::copy_old;
 use crate::live_support::{Harness, KillOnDrop, harness, harness_with_closer, is_running};
 use crate::support::{Fixture, GREEN, WAIT, shot_colour};
 
@@ -311,6 +313,41 @@ async fn the_clipboard_text_survives_the_end_of_a_live_desktop_after_a_paste() {
     again.input().press_key("ctrl+v").await.unwrap();
     fixture.wait_text("entry", "OLD").await;
     again.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_live_desktop_during_a_paste_gives_the_new_text_and_keeps_the_old_clipboard() {
+    let h = harness().await;
+    let live = h.open_live().await;
+    // The application is still busy with Ctrl+V when the live desktop is closed.
+    let fixture = Fixture::launch_with(&live, &[("GDM_FIXTURE_PASTE_STALL_MS", "600")]).await;
+    let _cleanup = KillOnDrop(fixture.pid);
+    copy_old(&live, &fixture, "copied").await;
+    live.input()
+        .type_text("x", TypeOptions::default())
+        .await
+        .unwrap();
+    fixture.wait_text("entry", "x").await;
+    let marker = fixture.events_of("text").len();
+
+    cancel_a_paste_at_its_key(live.input(), &fixture, "NEW čćž").await;
+    let seen = fixture.events_of("clipboard").len();
+    live.close().await;
+    let pasted = fixture
+        .wait_event("the late paste", "text", marker, |e| e["widget"] == "entry")
+        .await;
+    assert_eq!(pasted["text"], "xNEW čćž");
+
+    fixture
+        .wait_event("Mutter takes the clipboard over", "clipboard", seen, |e| {
+            formats_of(e).contains(&"text/plain;charset=utf-8".to_owned())
+        })
+        .await;
+    assert_eq!(
+        clipboard_of(&h).await,
+        Saved::Text("OLD".to_owned()),
+        "the text of the user is on the clipboard after the live desktop closed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

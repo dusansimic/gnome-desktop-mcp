@@ -137,7 +137,7 @@ steps:
 
 If a step fails, the run stops. The program lets go of every key and button, takes a screenshot (`failure.png`) and reports the step number and the error code. A step with `continue_on_error: true` does not stop the run. The failure is in the result, and counted in `ignored_failures`.
 
-A cancel (`recipe_cancel`, Ctrl+C, closing the desktop, or a stop of the server) ends the run at once, also in the middle of a drag or a wait. No key or button stays down. The recording is finished.
+A cancel (`recipe_cancel`, Ctrl+C, closing the desktop, or a stop of the server) ends the run at once, also in the middle of a drag or a wait. No key or button stays down. The recording is finished. One exception to "at once": if a paste has pressed its key, the run first waits until the app has read the text (at most 5 s), so that the app does not paste the old clipboard.
 
 While a recipe runs on a desktop, the tools that act on it (`app_launch`, `window_activate`, `pointer_*`, `type_text`, `press_key`, `record_*`) return `desktop_busy`. The tools that only read still work: `desktop_status`, `screenshot`, `pointer_position`, `ui_find`, `wait_for`. `desktop_close` cancels the recipe first. A desktop that the recipe opened itself is closed when the run ends, on every path.
 
