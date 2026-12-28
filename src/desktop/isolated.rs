@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -189,14 +189,14 @@ impl Isolated {
             &["--nofork", "--nopidfile", &config],
             &env,
         )?;
-        let bus = dirs.bus_socket();
-        self.wait_for(&format!("bus socket {}", bus.display()), || async {
-            bus.exists().then_some(())
-        })
-        .await?;
-        let conn = zbus::connection::Builder::address(dirs.bus_address().as_str())
-            .build()
-            .await?;
+        // The socket file appears before dbus-daemon listens, so only a connect tells.
+        let address = dirs.bus_address();
+        let conn = self
+            .wait_for(
+                &format!("the bus to accept connections at {address}"),
+                || connect_if_ready(&address),
+            )
+            .await??;
         let dbus = DBusProxy::new(&conn).await?;
 
         // The launcher cannot be started by the private bus (permission denied), so start
@@ -381,6 +381,23 @@ impl Drop for Isolated {
     }
 }
 
+/// Connects to the bus. `None` means that it does not listen yet; other errors are final.
+async fn connect_if_ready(address: &str) -> Option<Result<Connection>> {
+    // A bus that accepts but never answers must not hang the start.
+    let connect = zbus::connection::Builder::address(address).build();
+    match within("connect to the bus", STARTUP_TIMEOUT, connect).await {
+        Err(Error::Dbus(zbus::Error::Connection(e, _)))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            None
+        }
+        result => Some(result),
+    }
+}
+
 fn terminate_group(pgid: i32) {
     let Some(pid) = Pid::from_raw(pgid) else {
         return;
@@ -538,6 +555,25 @@ mod tests {
         assert_eq!(a.len(), 16);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn the_bus_is_ready_only_when_it_listens() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bus");
+        let address = format!("unix:path={}", path.display());
+        assert!(connect_if_ready(&address).await.is_none(), "no socket");
+
+        let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        rustix::net::bind(&socket, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        assert!(connect_if_ready(&address).await.is_none(), "not listening");
+
+        rustix::net::listen(&socket, 1).unwrap();
+        let peer = std::thread::spawn(move || drop(rustix::net::accept(&socket).unwrap()));
+        assert!(matches!(connect_if_ready(&address).await, Some(Err(_))));
+        peer.join().unwrap();
     }
 
     #[test]
